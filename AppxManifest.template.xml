@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Paquete local de mi-notch. Da identidad de paquete a la app para que Windows le deje leer
+  las notificaciones (capacidad userNotificationListener).
+
+  PLANTILLA: instalar.ps1 (tools\make_manifest.py) genera AppxManifest.xml con la ruta de esta carpeta
+  y lo registra, sin firmar, con el Modo de programador activado:
+    Add-AppxPackage -Register "<ruta>\AppxManifest.xml"
+  Se quita con:
+    Get-AppxPackage MiNotch.Local | Remove-AppxPackage
+
+  Ejecuta main.py con runtime\pythonw.exe: enlace al Python real creado por tools\make_runtime.py.
+  No se usa el pythonw del .venv: es un lanzador cuyo proceso hijo sale del contenedor y pierde la identidad.
+  La ruta de main.py es absoluta: Windows arranca las apps empaquetadas con la carpeta de trabajo en
+  System32, así que una ruta relativa no se encuentra. Si mueves la carpeta, vuelve a ejecutar instalar.ps1.
+  FileSystemWriteVirtualization/RegistryWriteVirtualization desactivadas: los datos siguen en
+  %LOCALAPPDATA%\mi-notch y "Iniciar con Windows" escribe en el HKCU real, igual que sin paquete.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap10 desktop6 rescap">
+
+  <Identity Name="MiNotch.Local" Publisher="CN=mi-notch" Version="{VERSION}" ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>mi-notch</DisplayName>
+    <PublisherDisplayName>mi-notch</PublisherDisplayName>
+    <Logo>assets\StoreLogo.png</Logo>
+    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
+    <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26200.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="es-es" />
+  </Resources>
+
+  <Applications>
+    <Application Id="MiNotch"
+                 Executable="runtime\pythonw.exe"
+                 uap10:Parameters="&quot;{MAIN_PY}&quot;"
+                 EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="mi-notch"
+        Description="Notch propio para Windows"
+        BackgroundColor="transparent"
+        Square150x150Logo="assets\Square150x150Logo.png"
+        Square44x44Logo="assets\Square44x44Logo.png" />
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <uap3:Capability Name="userNotificationListener" />
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+</Package>

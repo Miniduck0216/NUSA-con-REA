@@ -1,0 +1,15 @@
+# mi-notch: dependencias de la app (Python 3.11+, Windows 10 19041+ / Windows 11)
+PySide6-Essentials==6.12.0
+pycaw==20260927
+comtypes==1.4.17
+winrt-runtime==4.1.0
+winrt-Windows.ApplicationModel==4!10.0.28000.2957
+winrt-Windows.Devices.Bluetooth==4!10.0.28000.2957
+winrt-Windows.Devices.Enumeration==4!10.0.28000.2957
+winrt-Windows.Devices.Enumeration.Pnp==4!10.0.28000.2957
+winrt-Windows.Foundation==4!10.0.28000.2957
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957
+winrt-Windows.Media.Control==4!10.0.28000.2957
+winrt-Windows.Storage.Streams==4!10.0.28000.2957
+winrt-Windows.UI.Notifications==4!10.0.28000.2957
+winrt-Windows.UI.Notifications.Management==4!10.0.28000.2957

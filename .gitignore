@@ -1,0 +1,14 @@
+# Entorno y copias locales del intérprete (los crea instalar.ps1)
+.venv/
+runtime/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Generados al instalar / registrar el paquete local
+AppxManifest.xml
+microsoft.system.package.metadata/
+assets/mi-notch.ico
+
+# Capturas de las pruebas
+tests/out/
