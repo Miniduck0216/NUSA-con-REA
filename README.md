@@ -68,9 +68,13 @@ Pruebas y capturas con fuentes reales (`tests\out\real_*.png`, sistema simulado)
   (`notch/anim.py`): crece de píldora a panel, se ensancha para HUD y tarjetas, se alarga para la
   mascota. Los píxeles transparentes dejan pasar el ratón (comprobado con `WindowFromPoint`).
 - **Animación a la frecuencia del monitor:** mientras algo se mueve (muelles, fundidos, hover), un frame
-  por refresco (165 Hz en este equipo → 6 ms). Contenido vivo: ojos y tarjetas a 60 fps; ecualizador,
-  barra de la canción y cuenta atrás a 30 fps. En reposo solo vigila el ratón cada 40 ms y no repinta
-  si nada cambia; escondido no anima nada.
+  por refresco marcado por el compositor de Windows (`DwmFlush` en un hilo; 165 Hz aquí → 6,06 ms de
+  media), así no va a destiempo del monitor. Sin DWM, temporizador preciso con plazos fraccionarios.
+  Contenido vivo: ojos y tarjetas a 60 fps; ecualizador, barra de la canción y cuenta atrás a 30 fps.
+  En reposo solo vigila el ratón cada 40 ms y no repinta si nada cambia; escondido no anima nada.
+- **Nitidez con escala 125/150 %:** portadas, logos e iconos de archivos se reducen una vez al tamaño
+  físico con buen filtro y se guardan; los iconos del tiempo y los resplandores se pintan a tamaño
+  físico; las líneas finas caen sobre píxeles enteros.
 - **Consumo (medido en este equipo, 16 núcleos):** RAM en uso ~160 MB (privada ~75 MB). CPU con la
   píldora escondida ~6 % de un núcleo (<0,5 % del total); con la música animándose a la vista ~11 %
   de un núcleo (<1 % del total). Lo que más gastaba era releer el dispositivo de audio cada 2 s
@@ -101,8 +105,15 @@ Pruebas y capturas con fuentes reales (`tests\out\real_*.png`, sistema simulado)
 - **Pomodoro:** "reiniciar" para y vuelve a la duración completa; al acabar una fase, la siguiente
   queda en pausa hasta que pulses ▶.
 - **Iconos propios** (`notch/icons.py`): vectoriales en rejilla 24×24, trazo redondeado.
-- **Páginas** (`notch/pages.py`): Música, Pomodoro, Agua, Estante, Tareas, y opcionales Hoy y Oración.
-  Se deslizan y funden; flechas, rueda del ratón o barra de iconos sobre los puntos.
+- **Páginas** (`notch/pages.py`): Música, Pomodoro, Agua, Estante, Tareas, Hoy, Oración y Widgets.
+  Se deslizan y funden; flechas, rueda del ratón o barra de iconos sobre los puntos. Orden y cuáles se
+  ven en Ajustes → Páginas (Hoy y Oración, ocultas de fábrica).
+- **Widgets:** carrusel de tarjetas (Esta semana, Batería y Clima), dos a la vista, con muelle suave.
+- **Clima** (`notch/weather.py`): MET Norway (api.met.no). Solo se envían coordenadas con 2 decimales
+  y el User-Agent `mi-notch/1.0`; respeta `Expires` e `If-Modified-Since`, como mucho una petición
+  cada 30 min y caché en `%LOCALAPPDATA%\mi-notch\weather.json`. Ubicación de Windows si está
+  permitida; si no, ciudad o coordenadas en Ajustes → Widgets. Detrás de la tarjeta, un resplandor
+  del color del cielo (amanecer, día, atardecer, noche o gris si está nublado).
 
 ## Qué hay
 
@@ -117,6 +128,25 @@ Pruebas y capturas con fuentes reales (`tests\out\real_*.png`, sistema simulado)
 | Pomodoro, agua, tareas, estante, portapapeles, oración, calendario | Como en versiones anteriores, ahora con su página propia |
 | Pausar música en oración | Hecho |
 | Pausar al quitar los auriculares | Si se desconectan unos auriculares Bluetooth (aviso inmediato de Windows) o la salida de audio pasa de auriculares a otra cosa, se pausa todo lo que suena (Spotify, navegador…), una sola vez. Ajustes → Música y letras |
+
+## Pregunta, Traducir, cálculo, OCR y calendario
+
+| Función | Detalle |
+|---|---|
+| Pregunta (Gemini) | **Ctrl+Alt+Q** abre el notch con un campo de texto. Enter envía, Esc cierra (también al pasar a otra ventana), ↑ recupera la última pregunta. La respuesta llega en streaming y aparece poco a poco (negritas, listas y código en monoespaciada), con scroll y botón de copiar. Conversación corta solo en memoria |
+| Clave de Gemini | Ajustes → Pregunta. Se comprueba al pegarla (lista de modelos de AI Studio; si no vale, Vertex AI exprés). Va solo a Google en la cabecera `x-goog-api-key`, nunca en la URL. Se guarda cifrada con DPAPI |
+| Modelo | `gemini_model` (por defecto `gemini-2.5-flash`). Si no existe para tu clave, se usa el flash estable más nuevo |
+| Avisos claros | Lento (puntos y aviso a los 8 s), sin conexión, bloqueado por seguridad, cuota agotada (429), clave inválida (400/403) |
+| Traducir | Tab dentro de Pregunta. Dos columnas: idioma detectado y traducción. Destino elegible (por defecto español; si ya está en español, inglés) |
+| Cálculo rápido | Si el texto termina en `=`, se calcula al momento sin Gemini: `+ - * / ^ %` y paréntesis, coma o punto decimal. Parser propio con `ast`, sin `eval` |
+| Divisas | `100usd to idr=`, `100 usd a eur=`, `50€ en usd=`. Tasas de open.er-api.com, como mucho una petición cada 12 h, caché en `%LOCALAPPDATA%\mi-notch\rates.json` |
+| OCR | **Ctrl+Alt+T**: capa oscura sobre todos los monitores, eliges una zona (Esc cancela) y el texto se lee offline con el OCR de Windows y se copia al portapapeles |
+| Google Calendar sin OAuth | Ajustes → Calendario: pega la "Dirección secreta en formato iCal" (o cualquier `.ics`). Se descarga cada 15 min en otro hilo; parser propio (TZID, todo el día, RRULE, EXDATE). Eventos en morado y de solo lectura en Tareas, Hoy y Esta semana; aviso en el notch X minutos antes. La URL se guarda cifrada y nunca se registra |
+| Oración por ubicación | Ajustes → Oración → Usar mi ubicación. Método según el país (Kemenag, MWL, ISNA, Egipto, Umm al-Qura, Karachi, MUIS, JAKIM, Diyanet…), cambiable a mano. La ciudad sigue como alternativa |
+| Avisos | Píldora más tranquila: icono de la app, quién lo envía y qué dijo (con vista previa activada). Clic abre la app que lo envió; con el ratón encima no se va |
+
+Si otra app ya tiene Ctrl+Alt+Q o Ctrl+Alt+T registrado, el gancho de teclado del notch atiende
+esa combinación igualmente. Se puede apagar en Ajustes → Pregunta / OCR.
 
 ## Avisos de Windows (paquete local)
 

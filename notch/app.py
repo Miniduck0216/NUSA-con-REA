@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import threading
 from collections import deque
 import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QMimeData, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -24,15 +25,26 @@ from PySide6.QtGui import (
     QImage,
     QLinearGradient,
     QPainter,
+    QPalette,
     QPen,
     QPixmap,
     QRadialGradient,
 )
 from PySide6.QtCore import QFileInfo, QSize
 from PySide6.QtGui import QImageReader
-from PySide6.QtWidgets import QApplication, QFileIconProvider, QLineEdit, QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileIconProvider,
+    QGraphicsOpacityEffect,
+    QLineEdit,
+    QMenu,
+    QSystemTrayIcon,
+    QWidget,
+)
 
-from . import prayer, system
+from . import ask_view, calc, gemini, ics, prayer, system
+from . import weather as wx
+from .ask import AskSession
 from .anim import Spring, approach, clamp01, ease_out_back, ease_out_cubic, lerp, stagger
 from .battery import Battery, read_battery
 from .data import (
@@ -64,11 +76,12 @@ from .hud import (
     volume_hud,
     wifi_popup,
 )
+from .icons import HAND_WRIST
 from .idle import eyes_at, is_idle, read_idle_seconds
 from .keyhook import KeyHook
 from .osdhook import ShowWatcher, should_hide
 from .lyrics import LyricsService
-from .pages import CLIP_CARD_GAP, CLIP_CARD_W, PAGES, shelf_max_scroll, shelf_strip
+from .pages import CLIP_CARD_GAP, CLIP_CARD_W, DAYS_ES, MONTHS_ES, PAGES, WIDGETS_VISIBLE, shelf_max_scroll, shelf_strip
 from .pages import _paint_art as paint_art
 from .settings import Settings
 from .state import HoverState, Mode
@@ -90,13 +103,40 @@ PILL_SIZES = {
 }
 EAR = 10
 TOAST_SECONDS = 5.0
+EVENT_COLOR = "#bf5af2"  # eventos del calendario iCal (solo lectura): morado, distinto de las tareas
+OCR_ACCENT = "#30d158"
 XFADE_S = 0.24  # fundido cruzado entre contenidos de la píldora
 STAY_S = 3.0  # segundos que sigue visible tras quitar el ratón (auto-ocultar)
 WAVE_S = 2.0  # duración del saludo de la mascota al volver al PC
+WAVE_IN_S = 0.45  # la mano entra con un pequeño rebote
+WAVE_OUT_S = 0.4  # y se va encogiendo y desvaneciendo
+WAVE_HZ = 2.3  # vaivenes por segundo
+CLIP_PINS_FILE = "clipboard_pins.json"  # fijados del portapapeles: se guardan aunque no se recuerde el historial
 DEFAULT_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "mi-notch"
 PHASE_NAMES = {"work": "Enfoque", "short_break": "Descanso", "long_break": "Descanso largo"}
-DAYS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
-MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+DAYS = DAYS_ES
+MONTHS = MONTHS_ES
+
+
+def _smooth(t: float) -> float:
+    t = clamp01(t)
+    return t * t * (3 - 2 * t)
+
+
+def wave_hand(elapsed: float) -> tuple[float, float, float, float]:
+    """Pose de la mano del saludo a los `elapsed` segundos: (escala, opacidad, giro en grados, bajada 0..1).
+
+    Entra subiendo desde abajo con un rebote suave, se agita desde la muñeca con un vaivén que se va
+    amortiguando y al final se encoge mientras se desvanece. Al acabar la opacidad ya es 0: no salta
+    ni parpadea."""
+    e = max(0.0, min(WAVE_S, elapsed))
+    u = clamp01(e / WAVE_IN_S)
+    out = _smooth((WAVE_S - e) / WAVE_OUT_S)
+    scale = ease_out_back(u, 1.25) * (0.72 + 0.28 * out)
+    alpha = ease_out_cubic(e / 0.25) * out
+    env = _smooth((e - 0.05) / 0.35) * math.exp(-1.15 * max(0.0, e - WAVE_IN_S))
+    angle = 6 + 20 * math.sin(2 * math.pi * WAVE_HZ * (e - 0.12)) * env
+    return scale, alpha, angle, 1 - ease_out_cubic(u)
 
 
 class SystemProbe:
@@ -151,6 +191,28 @@ class SystemProbe:
     def wifi_async(self, callback) -> None:
         threading.Thread(target=lambda: callback(system.wifi_info()), daemon=True).start()
 
+    # Clima: red y ubicación de verdad (los tests usan un sistema falso sin ellas: solo caché)
+    weather_fetch = staticmethod(wx.http_fetch)
+    weather_locate = staticmethod(wx.windows_location)
+    # Tasas de cambio, calendario iCal y Gemini: red de verdad (el sistema falso no tiene red)
+    rates_fetch = staticmethod(calc.http_get)
+    calendar_fetch = staticmethod(ics.http_get)
+    gemini_stream = staticmethod(gemini.http_stream)
+    gemini_request = staticmethod(gemini.http_request)
+
+    @staticmethod
+    def ocr_recognize(img):
+        from .ocr import recognize
+
+        return recognize(img)
+
+    @staticmethod
+    def activate_app(aumid: str, app: str) -> None:
+        """Trae al frente (o abre) la app de un aviso, en un hilo: buscar ventanas cuesta un poco."""
+        from .appactivate import activate
+
+        threading.Thread(target=lambda: activate(aumid, app), name="mi-notch-abrir-app", daemon=True).start()
+
     def _w(self):
         if self._worker is None:
             from .media import WinRTWorker
@@ -175,6 +237,66 @@ class SystemProbe:
         return w.notif_state.get("access", "no-package"), w.notifications
 
 
+class VsyncClock(QObject):
+    """Marca el ritmo de los frames con el refresco real del monitor.
+
+    Un hilo espera en DwmFlush (vuelve cuando el compositor de Windows presenta un frame) y avisa al hilo
+    de la interfaz. Solo corre mientras hay animación; en reposo duerme en un Event (0 % de CPU). Si un
+    aviso aún no se ha atendido no se manda otro: los frames nunca se acumulan."""
+
+    frame = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.pending = False
+        self._on = threading.Event()
+        self._quit = False
+        self._thread = threading.Thread(target=self._loop, name="mi-notch-vsync", daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def available() -> bool:
+        if os.name != "nt" or QApplication.platformName() != "windows":
+            return False
+        import ctypes
+
+        try:
+            enabled = ctypes.c_int(0)
+            ctypes.windll.dwmapi.DwmIsCompositionEnabled(ctypes.byref(enabled))
+            return bool(enabled.value)
+        except (OSError, AttributeError):
+            return False
+
+    def run(self, on: bool) -> None:
+        if on and not self._on.is_set():
+            self._on.set()
+        elif not on and self._on.is_set():
+            self._on.clear()
+
+    def stop(self) -> None:
+        self._quit = True
+        self._on.set()
+
+    def _loop(self) -> None:
+        import ctypes
+
+        flush = ctypes.windll.dwmapi.DwmFlush
+        last = time.perf_counter()
+        while not self._quit:
+            self._on.wait()
+            if self._quit:
+                break
+            flush()
+            t = time.perf_counter()
+            if t - last < 0.002:  # DWM sin componer (pantalla apagada, sesión remota): no girar en vacío
+                time.sleep(0.004)
+                t = time.perf_counter()
+            last = t
+            if not self.pending and self._on.is_set():
+                self.pending = True
+                self.frame.emit()
+
+
 class TaskEdit(QLineEdit):
     escaped = Signal()
 
@@ -183,6 +305,54 @@ class TaskEdit(QLineEdit):
             self.escaped.emit()
             return
         super().keyPressEvent(e)
+
+
+MENU_STYLE = (
+    "QMenu { background: #1c1c1e; color: #f2f2f7; border: 1px solid #3a3a3c; border-radius: 8px; padding: 4px; }"
+    " QMenu::item { padding: 5px 22px 5px 14px; border-radius: 5px; }"
+    " QMenu::item:selected { background: #5e5ce6; } QMenu::item:disabled { color: #636366; }"
+    " QMenu::separator { height: 1px; background: #3a3a3c; margin: 4px 8px; }")
+
+
+class AskEdit(QLineEdit):
+    """Campo de Pregunta: Enter envía, Esc cierra, Tab cambia de modo, ↑ recupera la última pregunta.
+    Seleccionar, copiar, pegar, deshacer y rehacer son los de QLineEdit (menú contextual en español)."""
+
+    escaped = Signal()
+    tabbed = Signal()
+    recall = Signal()
+
+    def event(self, e) -> bool:  # Tab no debe mover el foco: cambia entre Pregunta y Traducir
+        if e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Tab, Qt.Key_Backtab):
+            self.tabbed.emit()
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e) -> None:  # noqa: N802
+        if e.key() == Qt.Key_Escape:
+            self.escaped.emit()
+            return
+        if e.key() == Qt.Key_Up and not self.text():
+            self.recall.emit()
+            return
+        super().keyPressEvent(e)
+
+    def contextMenuEvent(self, e) -> None:  # noqa: N802
+        menu = QMenu(self)
+        menu.setStyleSheet(MENU_STYLE)
+        has_sel = self.hasSelectedText()
+        clip = bool(QApplication.clipboard().text())
+        items = [("Deshacer", self.undo, self.isUndoAvailable()), ("Rehacer", self.redo, self.isRedoAvailable()),
+                 None, ("Cortar", self.cut, has_sel), ("Copiar", self.copy, has_sel), ("Pegar", self.paste, clip),
+                 ("Eliminar", self.del_, has_sel), None, ("Seleccionar todo", self.selectAll, bool(self.text()))]
+        for item in items:
+            if item is None:
+                menu.addSeparator()
+                continue
+            label, fn, ok = item
+            act = menu.addAction(label, fn)
+            act.setEnabled(ok)
+        menu.exec(e.globalPos())
 
 
 class NotchWindow(QWidget):
@@ -194,6 +364,7 @@ class NotchWindow(QWidget):
         tray: bool = True,
         lyrics: LyricsService | None = None,
         keyhook: bool = True,
+        weather: wx.WeatherService | None = None,
     ) -> None:
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -221,11 +392,33 @@ class NotchWindow(QWidget):
         else:
             self.shelf.load(self._path("shelf.json"))
         self.clips = ClipboardHistory(max_items=s.clipboard_max)
+        self.clips.load_pins(self._path(CLIP_PINS_FILE))  # los fijados se guardan siempre
         if s.clipboard_remember:
             self.clips.load(self._path("clipboard.json"))
         self.feed = NotificationFeed(preview=s.notif_preview)
         self.prayers = prayer.PrayerReminder()
         self.battery: Battery | None = self.probe.battery()
+        self.weather = weather or wx.WeatherService(
+            self._path("weather.json"), getattr(self.probe, "weather_fetch", None),
+            getattr(self.probe, "weather_locate", None))
+        self.sky_rgb: tuple | None = None  # color del cielo que se ve (se acerca poco a poco al real)
+        # Cálculo rápido (tasas de cambio), calendario iCal, Pregunta (Gemini) y OCR
+        self.rates = calc.RatesService(self._path("rates.json"), getattr(self.probe, "rates_fetch", None))
+        self.calendar = ics.CalendarService(self._path("calendar.json"), getattr(self.probe, "calendar_fetch", None))
+        self._cal_sent: set = set()
+        self.ask = AskSession(self._gemini_job)
+        self.ask_open = False
+        self.ask_calc: calc.CalcResult | None = None
+        self.ask_copied_at: float | None = None
+        self.ask_max_scroll = 0.0
+        self.ask_stick_bottom = True  # mientras llega la respuesta, se sigue el final (hasta que desplaces)
+        self._ask_last_q = ""
+        self._ask_was_active = False
+        self._ask_inactive_since: float | None = None
+        self._ocr_picker = None
+        self._ocr_job = None
+        self._prayer_cache: dict = {}
+        self._region: str | None | bool = False  # país de Windows (se lee una vez)
 
         self._det = {k: ChangeDetector() for k in ("caps", "num", "lang", "volume", "device", "bright", "battery", "wifi")}
         self._det["battery"].update(self.battery)
@@ -250,6 +443,14 @@ class NotchWindow(QWidget):
                 lambda: self.settings.take_volume_keys and self.settings.hud_volume,
             )
             self._keyhook.install()
+        self._hotkeys = None
+        if keyhook and getattr(self.probe, "real", False):
+            from .hotkeys import GlobalHotkeys
+
+            self._hotkeys = GlobalHotkeys({"ask": s.ask_hotkey, "ocr": s.ocr_hotkey}, self)
+            self._hotkeys.triggered.connect(self._on_hotkey)
+            self._hotkeys.failed_changed.connect(self._on_hotkey_failed)
+            self._hotkeys.start()
         self._notif_tracker = NotificationTracker()
         self._brands: dict[str, tuple] = {}  # logo y color por app (avisos)
         self._headphones_paused_at = -10.0
@@ -276,7 +477,8 @@ class NotchWindow(QWidget):
         self.editing_task: object = None  # None | "add" | índice
         self.lyrics_open = False
         self.shelf_view = "files"  # "files" | "clip"
-        self.copied_flash: tuple[int, float] | None = None
+        self.clip_filter = "all"  # "all" | "pinned": qué tarjetas del portapapeles se ven
+        self.copied_flash: tuple[str, float] | None = None  # (texto copiado, cuándo)
         self._wave_until = 0.0
         self._last_look_x = 0.0
         self._glow_cache: tuple | None = None
@@ -314,9 +516,18 @@ class NotchWindow(QWidget):
         self.ring_fill = Spring(0.0, 110, 0.86)  # el anillo junto a la hora se llena desde 0 al aparecer
         self.shelf_scroll = Spring(0.0, 240, 0.92)  # tiras del Estante: desplazamiento suave
         self.clip_scroll = Spring(0.0, 240, 0.92)
+        self.wg_scroll = Spring(0.0, 170, 1.0)  # carrusel de Widgets: muelle suave, sin rebote
+        self.wg_battery = Spring(0.0, 110, 0.9)  # el anillo de la batería se llena al llegar
+        self.ask_fade = Spring(0.0, 260, 1.0)  # 0 páginas … 1 Pregunta (fundido entre las dos vistas)
+        self.ask_scroll = Spring(0.0, 240, 0.95)  # desplazamiento de la respuesta
+        # Las formas se miden en píxeles: con 0,02 px de precisión basta (antes seguían moviéndose
+        # milésimas de píxel invisibles y se repintaba a la frecuencia del monitor sin motivo).
+        for sp in (self.shape_w, self.shape_h, self.shelf_scroll, self.clip_scroll, self.ask_scroll):
+            sp.precision = 0.02
         self._springs = [self.shape_w, self.shape_h, self.open, self.page_pos, self.lyrics_split,
                          self.lyric_scroll, self.water_gauge, self.focus_ring, self.drag_glow, self.dots_bar,
-                         self.hud_level, self.reveal, self.ring_fill, self.shelf_scroll, self.clip_scroll]
+                         self.hud_level, self.reveal, self.ring_fill, self.shelf_scroll, self.clip_scroll,
+                         self.wg_scroll, self.wg_battery, self.ask_fade, self.ask_scroll]
         self._icon_cache: dict[tuple, QPixmap | None] = {}
         self._icon_provider = None
         self._stay_until = 0.0
@@ -331,6 +542,24 @@ class NotchWindow(QWidget):
         self.task_edit.escaped.connect(self._task_cancel)
         self.task_edit.hide()
 
+        self.ask_edit = AskEdit(self)
+        self.ask_edit.setStyleSheet(
+            "QLineEdit { background: transparent; color: white; border: 0; padding: 0;"
+            " selection-background-color: #5e5ce6; selection-color: white; }")
+        pal = self.ask_edit.palette()
+        pal.setColor(QPalette.PlaceholderText, QColor(255, 255, 255, 105))
+        self.ask_edit.setPalette(pal)
+        self.ask_edit.setMaxLength(4000)
+        self._ask_fx = QGraphicsOpacityEffect(self.ask_edit)
+        self._ask_fx.setOpacity(0.0)
+        self.ask_edit.setGraphicsEffect(self._ask_fx)
+        self.ask_edit.returnPressed.connect(self._ask_submit)
+        self.ask_edit.escaped.connect(self.close_ask)
+        self.ask_edit.tabbed.connect(self._ask_toggle_mode)
+        self.ask_edit.recall.connect(lambda: self.ask_edit.setText(self._ask_last_q))
+        self.ask_edit.textChanged.connect(self._ask_text_changed)
+        self.ask_edit.hide()
+
         self._apply_settings()
         QApplication.clipboard().dataChanged.connect(self._on_clipboard)
         self._setup_network()
@@ -341,6 +570,11 @@ class NotchWindow(QWidget):
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
         self._timer.start(16)
+        self._frame_due = 0.0  # siguiente frame ideal (para no ir a destiempo con el monitor)
+        # Con animación, en Windows real: un frame por refresco del monitor sincronizado con él (DWM).
+        self._vsync = VsyncClock(self) if getattr(self.probe, "real", False) and VsyncClock.available() else None
+        if self._vsync is not None:
+            self._vsync.frame.connect(self._on_vsync)
 
     def _path(self, name: str) -> Path:
         return self.data_dir / name
@@ -348,16 +582,29 @@ class NotchWindow(QWidget):
     # ------------------------------------------------------------ páginas visibles
 
     def pages(self):
+        """Páginas que se ven, en el orden de Ajustes → Páginas. Nunca ninguna: si se ocultan todas,
+        queda Música."""
         s = self.settings
-        hidden = {"today": not s.today_page, "prayer": not s.prayer_page}
-        return [p for p in PAGES if not hidden.get(p.key, False)]
+        by_key = {p.key: p for p in PAGES}
+        out = [by_key[k] for k in s.page_order if k in by_key and s.page_visible(k)]
+        return out or [by_key["music"]]
+
+    def go_key(self, key: str) -> bool:
+        """Va a la página `key` si está visible."""
+        keys = [p.key for p in self.pages()]
+        if key not in keys:
+            return False
+        self.go_page(keys.index(key))
+        return True
 
     def go_page(self, index: int) -> None:
         n = len(self.pages())
         if index % n != self.page:
             self.water_gauge.snap(0.0)  # la página nueva muestra su cantidad llenándose
             self.focus_ring.snap(0.0)
+            self.wg_battery.snap(0.0)
         self.page = index % n
+        self._cur_key = self.pages()[self.page].key  # para seguir en ella si se reordena o se oculta otra
         self.page_pos.set(float(self.page))
         if self.page == 0 and self.page_pos.value > n - 1.5:  # vuelta: de la última a la primera
             self.page_pos.snap(-1.0)
@@ -367,23 +614,100 @@ class NotchWindow(QWidget):
             self.page_pos.set(float(n - 1))
 
     def page_key(self) -> str:
-        return self.pages()[self.page].key
+        pages = self.pages()
+        return pages[min(self.page, len(pages) - 1)].key
+
+    # ------------------------------------------------------------ widgets y clima
+
+    def widget_cards(self) -> list[str]:
+        return ["week", "battery"] + (["weather"] if self.settings.weather_on else [])
+
+    def wg_max_scroll(self) -> float:
+        return float(max(0, len(self.widget_cards()) - WIDGETS_VISIBLE))
+
+    def scroll_widgets(self, step: int) -> bool:
+        """Desplaza el carrusel una tarjeta. False si ya estaba en el borde."""
+        target = max(0.0, min(self.wg_max_scroll(), round(self.wg_scroll.target) + step))
+        if target == self.wg_scroll.target:
+            return False
+        self.wg_scroll.set(target)
+        return True
+
+    def weather_place(self):
+        return wx.resolve_location(self.settings, self.weather)
+
+    def weather_forecast(self):
+        """Pronóstico guardado para el sitio elegido (o el último que haya si no se sabe el sitio)."""
+        fc = self.weather.forecast
+        place = self.weather_place()
+        if fc is None:
+            return None
+        if place is None:  # aún sin ubicación de Windows: lo último guardado; sin coordenadas elegidas, nada
+            return fc if self.settings.weather_city == "auto" else None
+        if wx.round_coords(place[0], place[1]) != (fc.lat, fc.lon):
+            return None  # es de otro sitio: mejor "cargando" que el tiempo de otra ciudad
+        return fc
+
+    def _weather_tick(self, now: float, dt: float) -> bool:
+        """Pide el clima cuando toca y acerca el color del cielo al real. True si el color se mueve."""
+        s = self.settings
+        if not (s.weather_on and s.page_visible("widgets")):
+            return False
+        if self._every("weather", 20.0, now):
+            if s.weather_city == "auto":
+                self.weather.locate_async()
+            place = self.weather_place()
+            if place is not None:
+                self.weather.refresh(place[0], place[1])
+        if self._mode is not Mode.EXPANDED or self.page_key() != "widgets":
+            return False
+        target = self._sky_target()
+        if target is None:
+            self.sky_rgb = None
+            return False
+        if self.sky_rgb is None:
+            self.sky_rgb = target
+            return True
+        cur = tuple(approach(c, t, dt, 2.2) for c, t in zip(self.sky_rgb, target))
+        moving = max(abs(c - t) for c, t in zip(cur, target)) > 0.6
+        self.sky_rgb = cur if moving else target
+        return moving
+
+    def _sky_target(self):
+        fc = self.weather_forecast()
+        wall = datetime.now()
+        cur = fc.current(wall.astimezone()) if fc else None
+        if cur is None:
+            return None
+        cond = wx.condition(cur.symbol)
+        rise, set_ = wx.sun_hours(fc.lat, fc.lon, wall.date(), wx.local_tz_hours(wall))
+        return wx.sky_color(wall.hour + wall.minute / 60 + wall.second / 3600, cond, rise, set_)
 
     # ------------------------------------------------------------ bandeja y red
 
+    @staticmethod
+    def tray_icon() -> QIcon:
+        """Icono de la bandeja dibujado a cada tamaño que Windows puede pedir (16 px a 100 %, 20 a 125 %,
+        24 a 150 %…). Antes era uno de 32 px que Windows reducía: se veía borroso."""
+        icon = QIcon()
+        for size in (16, 20, 24, 32, 40, 48, 64):
+            pix = QPixmap(size, size)
+            pix.fill(Qt.transparent)
+            p = QPainter(pix)
+            p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+            p.scale(size / 32, size / 32)
+            p.setBrush(QColor("black"))
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(QRectF(1, 8, 30, 16), 8, 8)
+            p.setBrush(QColor("white"))
+            p.drawRoundedRect(QRectF(11, 12, 3, 8), 1.5, 1.5)
+            p.drawRoundedRect(QRectF(18, 12, 3, 8), 1.5, 1.5)
+            p.end()
+            icon.addPixmap(pix)
+        return icon
+
     def _build_tray(self) -> QSystemTrayIcon:
-        pix = QPixmap(32, 32)
-        pix.fill(Qt.transparent)
-        p = QPainter(pix)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor("black"))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(QRectF(1, 8, 30, 16), 8, 8)
-        p.setBrush(QColor("white"))
-        p.drawRoundedRect(QRectF(11, 12, 3, 8), 1.5, 1.5)
-        p.drawRoundedRect(QRectF(18, 12, 3, 8), 1.5, 1.5)
-        p.end()
-        tray = QSystemTrayIcon(QIcon(pix), self)
+        tray = QSystemTrayIcon(self.tray_icon(), self)
         tray.setToolTip("mi-notch")
         menu = QMenu()
         menu.addAction("Ajustes…", self.open_settings)
@@ -441,12 +765,53 @@ class NotchWindow(QWidget):
         if self.settings_window is None:
             self.settings_window = SettingsWindow(
                 self.settings, self._on_setting, self._on_settings_action, self._screen_names,
-                self.notif_status_text)
+                self.notif_status_text, self.weather_status_text, gemini_check=self._gemini_check,
+                calendar_status=self.calendar_status_text, prayer_status=self.prayer_status_text)
         if section:
             self.settings_window.show_section(section)
         self.settings_window.show()
         self.settings_window.raise_()
         self.settings_window.activateWindow()
+
+    def weather_status_text(self) -> str:
+        place = self.weather_place()
+        if not self.settings.weather_on:
+            return "Apagado"
+        if place is None:
+            if self.settings.weather_city == "auto":
+                return "Sin ubicación de Windows: elige una ciudad o escribe coordenadas"
+            return "Escribe las coordenadas"
+        fc = self.weather_forecast()
+        when = f" · actualizado {datetime.fromtimestamp(fc.fetched):%H:%M}" if fc else ""
+        return f"{place[2]} ({place[0]:.2f}, {place[1]:.2f}){when}"
+
+    def calendar_status_text(self) -> str:
+        if not self.settings.calendar_url:
+            return "Sin calendario: pega la dirección secreta en formato iCal"
+        if not ics.valid_url(self.settings.calendar_url):
+            return "La dirección no parece una URL (debe empezar por https://)"
+        c = self.calendar
+        if c.busy and not c.fetched:
+            return "Descargando…"
+        when = f" · actualizado {datetime.fromtimestamp(c.fetched):%H:%M}" if c.fetched else ""
+        if c.error:
+            return f"{c.error}{when}"
+        n = len(c.events)
+        return f"{n} evento{'s' if n != 1 else ''} cerca de hoy{when}" if c.fetched else "Esperando la descarga…"
+
+    def prayer_status_text(self) -> str:
+        city, method, label, country = self.prayer_setup()
+        where = f"{label} ({city.lat:.2f}, {city.lng:.2f})"
+        auto = " (automático)" if self.settings.prayer_method == "auto" else ""
+        cn = prayer.COUNTRY_NAMES.get(country or "", country or "país desconocido")
+        return f"{where} · {cn} · {method.name}{auto}"
+
+    def _gemini_check(self, key: str, model: str, vertex: bool) -> gemini.KeyCheck:
+        """Comprobación de la clave (la llama Ajustes desde un hilo aparte)."""
+        request = getattr(self.probe, "gemini_request", None)
+        if request is None:
+            return gemini.KeyCheck(False, "Sin conexión: no pude comprobar la clave")
+        return gemini.validate_key(key, model, vertex, request)
 
     def _screen_names(self) -> list[str]:
         out = []
@@ -475,12 +840,30 @@ class NotchWindow(QWidget):
             self.shelf.save(self._path("shelf.json"))
         if key == "show_lyrics" and not s.show_lyrics:
             self.lyrics_open = False
+        current = getattr(self, "_cur_key", None)  # la de antes del cambio (los ajustes ya cambiaron)
+        if key in ("hidden_pages", "page_order", "today_page", "prayer_page", "widgets_page"):
+            s.sync_pages(key)
+        if key == "weather_on":
+            self.wg_scroll.set(min(self.wg_scroll.target, self.wg_max_scroll()))
+        if key in ("ask_hotkey", "ocr_hotkey") and self._hotkeys is not None:
+            name = key.split("_")[0]
+            if not getattr(s, key) and self._keyhook is not None:
+                self._keyhook.combos.discard(name)
+            self._hotkeys.set_enabled(name, bool(getattr(s, key)))
+        if key == "calendar_url":
+            self._cal_sent.clear()
+            self.calendar.refresh_now(s.calendar_url)
+        if key.startswith(("prayer_", "weather_")):
+            self._prayer_cache.clear()
         s.save(self._path("settings.json"))
         if getattr(self, "_tray_checks", None) and key in self._tray_checks:
             act = self._tray_checks[key]
             act.blockSignals(True)
             act.setChecked(getattr(s, key))
             act.blockSignals(False)
+        keys = [p.key for p in self.pages()]
+        if current in keys:  # al reordenar u ocultar otras, se sigue en la misma página
+            self.page = keys.index(current)
         self._apply_settings()
 
     def _on_settings_action(self, name: str) -> None:
@@ -488,6 +871,12 @@ class NotchWindow(QWidget):
             self.water.reset(datetime.now().toordinal())
         elif name == "notif_permission":
             QDesktopServices.openUrl(QUrl("ms-settings:privacy-notifications"))
+        elif name == "location_permission":
+            QDesktopServices.openUrl(QUrl("ms-settings:privacy-location"))
+        elif name == "calendar_refresh":
+            self.calendar.refresh_now(self.settings.calendar_url)
+        elif name == "ocr_languages":
+            QDesktopServices.openUrl(QUrl("ms-settings:regionlanguage"))
 
     def _apply_settings(self) -> None:
         s = self.settings
@@ -504,6 +893,7 @@ class NotchWindow(QWidget):
         self.shape_w.k = self.shape_h.k = 320 * stiff
         self.open.k = 240 * stiff
         self.page = min(self.page, len(self.pages()) - 1)
+        self._cur_key = self.pages()[self.page].key
         self.page_pos.snap(float(self.page))
         self._place_window()
         self.update()
@@ -541,13 +931,17 @@ class NotchWindow(QWidget):
             need_w, need_h = max(self.shape_w.value, self._target_shape()[0]), max(
                 self.shape_h.value, self._target_shape()[1])
         w = round(need_w + (2 * EAR + 24) * k)
+        w += w % 2  # ancho par: al cambiar de tamaño la forma no se corre medio píxel (centro = x + w / 2)
         h = round(need_h + 16 * k + self._top())
         g = self._screen_geometry()
-        if (self.width(), self.height()) != (w, h):
-            self.setFixedSize(w, h)
         x, y = g.center().x() - w // 2, g.top()
-        if (self.x(), self.y()) != (x, y):
-            self.move(x, y)
+        if (self.x(), self.y(), self.width(), self.height()) != (x, y, w, h):
+            # Tamaño y posición en una sola operación: con setFixedSize + move eran dos y, entre una y
+            # otra, Windows podía mostrar un frame con la forma corrida medio ancho (un salto al abrir).
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.setGeometry(x, y, w, h)
+            self.setFixedSize(w, h)
 
     def _fit_window(self) -> None:
         """Crece al momento si la forma lo necesita; encoge solo cuando los muelles han parado."""
@@ -615,6 +1009,8 @@ class NotchWindow(QWidget):
     def _target_shape(self) -> tuple[float, float]:
         k = self.base_k()
         if self._mode is Mode.EXPANDED:
+            if self.ask_open:
+                return ask_view.ASK_W * k * PANEL_SCALE, ask_view.panel_height(self, self._ask_ui())
             return PANEL_W * k * PANEL_SCALE, PANEL_H * k * PANEL_SCALE
         kind, payload = self.pill_kind()
         w, h = PILL_SIZES.get(kind, PILL_SIZES["status"])
@@ -665,7 +1061,7 @@ class NotchWindow(QWidget):
 
     def _refill(self) -> None:
         """Lo que representa una cantidad (anillo, agua, pomodoro) vuelve a 0 y sube hasta su valor."""
-        for sp in (self.ring_fill, self.water_gauge, self.focus_ring):
+        for sp in (self.ring_fill, self.water_gauge, self.focus_ring, self.wg_battery):
             sp.snap(0.0)
 
     # ------------------------------------------------------------ bucle
@@ -691,8 +1087,7 @@ class NotchWindow(QWidget):
         self._hold_since = (self._hold_since or now) if held else None
         self._drag_poll = bool(self._hold_since and now - self._hold_since > 0.3)
         if self._drag_poll and self._mode is Mode.PILL:
-            keys = [p.key for p in self.pages()]
-            self.go_page(keys.index("shelf"))
+            self.go_key("shelf")
         inside = over or self._dragging_in or self._drag_poll
         if self.editing_task is not None:
             inside = True
@@ -700,10 +1095,20 @@ class NotchWindow(QWidget):
             inside = self.force_inside
         if s.open_on == "click" and self._mode is Mode.PILL:
             inside = inside and (self._click_open or self._drag_poll)
+        # Sobre un aviso, el panel no se abre: un clic abre la app que lo envió. Mientras el ratón está
+        # encima, el aviso no se va.
+        ov = self._overlay
+        notif_hover = (over and ov is not None and ov[0] == "notif" and now < ov[2] and self._mode is Mode.PILL
+                       and not self.ask_open and not self._drag_poll)
+        if notif_hover:
+            inside = False
+            self._overlay = (ov[0], ov[1], max(ov[2], now + 1.2))
+        if self.ask_open:
+            inside = True
         self._apply_mode(self.hover.pointer(inside, now))
         self._set_click_through(
             self._mode is Mode.PILL and self.open.value < 0.5 and s.open_on == "hover"
-            and not self._drag_poll and self.editing_task is None)
+            and not self._drag_poll and self.editing_task is None and not notif_hover and not self.ask_open)
 
         if self._every("fullscreen", 1.0, now):
             self._check_fullscreen()
@@ -723,7 +1128,7 @@ class NotchWindow(QWidget):
             self._idle_since = None
 
         # hover animado
-        self._hover_id = self._hit_at(local) if inside else None
+        self._hover_id = self._hit_at(local) if (inside or notif_hover) else None
         moving = False
         for key in set(self._hover_amt) | ({self._hover_id} if self._hover_id else set()):
             target = 1.0 if key == self._hover_id else 0.0
@@ -748,6 +1153,12 @@ class NotchWindow(QWidget):
         self.dots_bar.set(1.0 if bar_hover and s.page_icons and self._mode is Mode.EXPANDED else 0.0)
         self.lyrics_split.set(1.0 if self.lyrics_open and self.page_key() == "music" else 0.0)
         self.water_gauge.set(self.water.fraction())
+        self.wg_battery.set(self.battery.percent / 100 if self.battery else 0.0)
+        if self._weather_tick(now, dt):
+            moving = True
+        if self._ask_tick(now, dt):
+            moving = True
+        self._ocr_poll()
         ring = self._ring_now()
         self.ring_fill.set(ring[0] if ring else 0.0)
         # El anillo del Pomodoro muestra lo que queda; sube desde 0 hasta ahí al llegar a la página.
@@ -780,26 +1191,61 @@ class NotchWindow(QWidget):
 
         self._fit_window()
         self._position_task_edit()
+        self._position_ask_edit()
 
         # Contenido vivo, por cuánto se mueve: ojos y tarjetas (formas que se desplazan) a 60 fps;
         # ecualizador, barra de la canción y cuenta atrás (cambian poco por frame) a 30 fps.
         hidden = self.reveal.value < 0.01 and self.reveal.target == 0.0
         live_fast = not hidden and kind in ("eyes", "wave", "card", "notif") and self._mode is Mode.PILL
+        page = self.page_key()
         live_slow = not hidden and (
             (kind in ("music", "music-lyric") and self._mode is Mode.PILL)
             or (self._mode is Mode.EXPANDED and (
-                (self.pomo.phase != IDLE and self.page_key() == "focus")
-                or (self.page_key() == "music" and self.media_state() is not None))))
-        key = (self._mode, pkey, self.battery, wall.minute)
+                (self.pomo.phase != IDLE and page == "focus")
+                or (page == "music" and self.media_state() is not None)
+                or (page == "widgets" and self.battery is not None and self.battery.charging))))
+        fc = self.weather.forecast
+        key = (self._mode, pkey, self.battery, wall.minute, fc.fetched if fc else None, self.weather.error)
         if moving or live_fast or live_slow or key != getattr(self, "_last_key", None):
             self._last_key = key
             self.update()
-        # Decisión: mientras algo se mueve (muelles, fundidos, hover), un frame por refresco del monitor
-        # (165 Hz aquí); en reposo 40 ms, suficiente para reaccionar al ratón sin gastar CPU.
-        frame = max(4, int(1000 / self._refresh_hz()))
-        interval = frame if moving else 16 if live_fast else 33 if live_slow else 40
+        self._schedule_frame(now, moving or kind == "wave", live_fast, live_slow)
+
+    def _schedule_frame(self, now: float, animating: bool, live_fast: bool, live_slow: bool) -> None:
+        """Cuándo llega el siguiente frame.
+
+        Decisión: mientras algo se mueve (muelles, fundidos, hover, saludo), un frame por refresco del
+        monitor. En Windows lo marca DWM (DwmFlush, en un hilo): frames alineados con el refresco real,
+        sin el desfase de un temporizador de milisegundos enteros (16 ms en un monitor de 60 Hz son
+        62,5 fps: cada pocos frames uno se mostraba dos veces y la animación daba un tironcito).
+        Sin DWM: temporizador preciso con plazos fraccionarios (6, 7, 7, 6… ms ≈ 6,94 ms a 144 Hz).
+        En reposo 40 ms como antes, suficiente para reaccionar al ratón sin gastar CPU."""
+        if animating and self._vsync is not None:
+            self._vsync.run(True)
+            if self._timer.interval() != 40:
+                self._timer.setInterval(40)  # el temporizador queda de respaldo
+            return
+        if self._vsync is not None:
+            self._vsync.run(False)
+        if animating:
+            period = 1.0 / self._refresh_hz()
+            if self._frame_due < now - period or self._frame_due > now + period:
+                self._frame_due = now  # tras una pausa o un tirón: se vuelve a empezar desde ahora
+            while self._frame_due <= now + 0.0005:  # un tick extra (tecla, aviso) no adelanta el plazo
+                self._frame_due += period
+            interval = max(1, round((self._frame_due - now) * 1000))
+            self._timer.start(interval)  # reinicia desde ahora: el plazo compensa lo que tardó el frame
+            return
+        interval = 16 if live_fast else 33 if live_slow else 40
         if interval != self._timer.interval():  # cambiarlo reinicia el temporizador de Qt: solo si cambia
             self._timer.setInterval(interval)
+
+    def _on_vsync(self) -> None:
+        """Refresco del monitor (hilo de DWM). Si un frame aún no se ha atendido, se salta: nunca se
+        acumulan."""
+        if self._vsync is not None:
+            self._vsync.pending = False
+        self._tick()
 
     def _update_reveal(self, now: float, over: bool) -> None:
         """Auto-ocultar. Emerge con: ratón en el borde superior, ratón encima, panel abierto,
@@ -816,7 +1262,7 @@ class NotchWindow(QWidget):
             return
         kind, _ = self.pill_kind()
         pointer = over or self._in_hot_zone() or self._mode is Mode.EXPANDED or self._drag_poll \
-            or self.editing_task is not None or self.force_inside is True
+            or self.editing_task is not None or self.force_inside is True or self.ask_open
         if pointer:
             self._stay_until = now + STAY_S
         show = pointer or now < self._stay_until or kind in ("hud", "card", "toast", "notif", "eyes", "wave", "music-lyric")
@@ -837,6 +1283,15 @@ class NotchWindow(QWidget):
         classes = self.probe.classes_under(pts, int(self.winId()))
         result = system.area_covered(classes)
         return self._covered if result is None else result
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_vsync", None) is not None:
+            self._vsync.stop()
+        if getattr(self, "_hotkeys", None) is not None:
+            self._hotkeys.stop()
+        if getattr(self, "ask", None) is not None:
+            self.ask.cancel()
+        super().closeEvent(event)
 
     def _refresh_hz(self) -> float:
         sc = self.screen()
@@ -875,6 +1330,8 @@ class NotchWindow(QWidget):
             self._save_todo()
         if self._every("prayer", 5.0, now):
             self._check_prayers(wall)
+        if self._every("calendar", 5.0, now):
+            self._calendar_tick(wall)
         if self._every("battery", 0.5, now):  # llamada barata: el aviso de cargador sale en ≤0,5 s
             self.battery = self.probe.battery()
             change = self._det["battery"].update(self.battery)
@@ -884,7 +1341,7 @@ class NotchWindow(QWidget):
                     self.show_hud(popup)
 
     def _check_fullscreen(self) -> None:
-        busy = bool(self.probe.fullscreen()) and self.settings.hide_fullscreen
+        busy = bool(self.probe.fullscreen()) and self.settings.hide_fullscreen and not self.ask_open
         if busy and not self._hidden_fullscreen:
             self._hidden_fullscreen = True
             self.hide()
@@ -896,7 +1353,7 @@ class NotchWindow(QWidget):
         s = self.settings
         if not (s.prayer_at_time or s.prayer_before10 or s.prayer_pause_media):
             return
-        times = prayer.prayer_times(prayer.city_by_name(s.prayer_city), wall.date(), s.prayer_shift)
+        times = self.prayer_times(wall.date())
         for name, kind in self.prayers.check(times, wall, s.prayer_at_time or s.prayer_pause_media,
                                              s.prayer_before10):
             if kind == "now" and s.prayer_pause_media:
@@ -908,6 +1365,281 @@ class NotchWindow(QWidget):
             self.show_toast(f"{name}: {'ahora' if kind == 'now' else 'en 10 minutos'}")
             if s.prayer_sound:
                 self.probe.chime()
+
+    # ---- oración: ciudad o ubicación, y método según el país
+
+    def _windows_region(self) -> str | None:
+        if self._region is False:
+            self._region = prayer.windows_region() if getattr(self.probe, "real", False) else None
+        return self._region
+
+    def prayer_setup(self) -> tuple[prayer.City, prayer.Method, str, str | None]:
+        """(sitio, método, nombre que se muestra, país). Con "Usar mi ubicación": la de Windows o las
+        coordenadas propias de Widgets; si no hay ninguna, la ciudad elegida."""
+        s = self.settings
+        city, label, country = None, "", None
+        if s.prayer_use_location:
+            g = self.weather.geo()
+            if g is None and (s.weather_lat, s.weather_lon) != (0.0, 0.0):
+                g = (s.weather_lat, s.weather_lon)
+            if g is not None:
+                city = prayer.City("Tu ubicación", g[0], g[1], wx.local_tz_hours())
+                label = "Tu ubicación"
+                country = prayer.country_at(g[0], g[1], self._windows_region())
+        if city is None:
+            city = prayer.city_by_name(s.prayer_city)
+            label = city.name
+            country = prayer.CITY_COUNTRY.get(city.name)
+        method = prayer.method_for_country(country) if s.prayer_method == "auto" else prayer.method_by_key(s.prayer_method)
+        return city, method, label, country
+
+    def prayer_times(self, day) -> dict:
+        """Horarios de un día (en caché: no se recalculan en cada frame)."""
+        s = self.settings
+        city, method, _label, _c = self.prayer_setup()
+        key = (city, method.key, day, tuple(sorted(s.prayer_shift.items())))
+        hit = self._prayer_cache.get(key)
+        if hit is None:
+            if len(self._prayer_cache) > 8:
+                self._prayer_cache.clear()
+            hit = self._prayer_cache[key] = prayer.prayer_times(city, day, s.prayer_shift, method)
+        return hit
+
+    def prayer_label(self) -> str:
+        _city, method, label, _c = self.prayer_setup()
+        return f"{label} · {prayer.METHOD_SHORT.get(method.key, method.name)}"
+
+    def calendar_events(self) -> list:
+        return self.calendar.events if self.settings.calendar_url else []
+
+    def _calendar_tick(self, wall: datetime) -> None:
+        s = self.settings
+        self.calendar.tick(s.calendar_url)
+        if s.prayer_use_location and self._every("prayer_geo", 20.0, time.monotonic()):
+            self.weather.locate_async()
+        for e in ics.due_reminders(self.calendar_events(), wall, s.calendar_remind_min, self._cal_sent):
+            mins = max(1, math.ceil((e.start - wall).total_seconds() / 60 - 0.01))
+            sub = f"En {mins} min" + (f" · {e.location}" if e.location else "")
+            self.show_hud(Hud("calendar", e.title, f"{e.start:%H:%M}", sub=sub, card=True, accent=EVENT_COLOR))
+            if s.sounds:
+                self.probe.chime()
+
+    # ---- atajos globales: Pregunta y OCR
+
+    def _on_hotkey(self, name: str) -> None:
+        if name == "ask":
+            if self.ask_open and self.isActiveWindow() and self.ask_edit.hasFocus():
+                self.close_ask()
+            else:
+                self.open_ask()
+        elif name == "ocr":
+            self.start_ocr()
+
+    def _on_hotkey_failed(self, name: str) -> None:
+        """Otra app ya tenía la combinación: la atiende el gancho de teclado (si está), que llega antes."""
+        from .hotkeys import HOTKEYS
+
+        if self._keyhook is not None and self._keyhook.installed:
+            self._keyhook.combos.add(name)  # sin aviso: el atajo funciona igual
+        else:
+            self.show_toast(f"{HOTKEYS[name][2]} está ocupado por otra app")
+
+    # ---- Pregunta
+
+    def _ask_ui(self) -> Ui:
+        """Contexto de medida del panel de Pregunta (misma escala y letra que al pintar)."""
+        return Ui(None, self.base_k() * PANEL_SCALE, {}, 1.0, PANEL_TEXT, PANEL_ICON)
+
+    def _gemini_job(self, key: str, endpoint: str, model: str, body: dict):
+        stream = getattr(self.probe, "gemini_stream", None)
+        request = getattr(self.probe, "gemini_request", None) or (lambda *a: (0, b""))
+        if stream is None:  # sin red (sistema falso): falla como sin conexión
+            def stream(*_a):
+                raise gemini.GeminiError("Sin conexión: no pude llegar a Gemini. Revisa tu red.", 0, "offline")
+        job = gemini.StreamJob(key, endpoint, model, body, stream, request)
+        return job.start(sync=bool(getattr(self.probe, "gemini_sync", False)))
+
+    def open_ask(self, mode: str | None = None) -> None:
+        """Abre el notch en modo Pregunta con el cursor en el campo de texto."""
+        self.ask.forget_if_stale()
+        if mode in ("ask", "translate"):
+            self.ask.mode = mode
+        self.ask_open = True
+        self._ask_was_active, self._ask_inactive_since = False, None
+        if self.editing_task is not None:
+            self._task_cancel()
+        self.ask_fade.set(1.0)
+        self.hover.mode = Mode.EXPANDED
+        self._apply_mode(Mode.EXPANDED)
+        self.reveal.set(1.0)
+        self._set_click_through(False)
+        self._update_ask_placeholder()
+        self._ask_text_changed(self.ask_edit.text())
+        if self.isHidden():
+            self.show()
+        self._position_ask_edit(force=True)
+        self.raise_()
+        self.activateWindow()
+        self._bring_to_front()
+        self.ask_edit.setFocus(Qt.ShortcutFocusReason)
+        self.ask_edit.selectAll()
+        self._tick()
+
+    def close_ask(self) -> None:
+        if not self.ask_open:
+            return
+        self.ask_open = False
+        self.ask.cancel()
+        self.ask_fade.set(0.0)
+        self.ask_edit.clearFocus()
+        self.ask_edit.hide()
+        self.hover.mode = Mode.PILL
+        self._apply_mode(Mode.PILL)
+        if self._hidden_fullscreen:
+            self.hide()
+        self.update()
+
+    def _bring_to_front(self) -> None:
+        """Trae la ventana al frente para que el campo reciba el teclado (ver system.force_foreground)."""
+        system.force_foreground(int(self.winId()))
+
+    def _update_ask_placeholder(self) -> None:
+        self.ask_edit.setPlaceholderText(
+            "Texto para traducir…" if self.ask.mode == "translate" else "Pregunta lo que quieras…")
+
+    def _ask_toggle_mode(self) -> None:
+        self._ask_set_mode("translate" if self.ask.mode == "ask" else "ask")
+
+    def _ask_set_mode(self, mode: str) -> None:
+        if mode == self.ask.mode:
+            return
+        self.ask.cancel()
+        self.ask.mode = mode
+        self.ask.reveal = float(len(self.ask.target_text()))
+        self.ask_scroll.snap(0.0)
+        self.ask_stick_bottom = True
+        self._update_ask_placeholder()
+        self._ask_text_changed(self.ask_edit.text())
+        self.update()
+
+    def _ask_text_changed(self, text: str) -> None:
+        """Termina en "=": se calcula al momento (sin Gemini)."""
+        self.ask_calc = calc.quick_answer(text, self.rates) if self.ask.mode == "ask" else None
+        self.update()
+
+    def ask_copy_text(self) -> str:
+        return self.ask.copy_text()
+
+    def _ask_copy(self, text: str) -> None:
+        if text:
+            QApplication.clipboard().setText(text)
+            self.ask_copied_at = time.monotonic()
+
+    def _ask_submit(self) -> None:
+        text = self.ask_edit.text()
+        if self.ask_calc is not None:
+            self._ask_copy(self.ask_calc.value)  # Enter con un cálculo: copia el resultado
+            return
+        s = self.settings
+        endpoint = s.gemini_endpoint or ("vertex" if s.gemini_vertex else "aistudio")
+        if self.ask.mode == "translate":
+            started = self.ask.translate(text, s.translate_target, s.gemini_key, endpoint, s.gemini_model)
+        else:
+            started = self.ask.ask(text, s.gemini_key, endpoint, s.gemini_model)
+            if started:
+                self._ask_last_q = text.strip()
+                self.ask_edit.clear()
+        if started:
+            self.ask_stick_bottom = True
+            if self.ask.mode == "translate":
+                self.ask_scroll.snap(0.0)
+        self._tick()
+
+    def _ask_tick(self, now: float, dt: float) -> bool:
+        """Recoge la respuesta, la hace aparecer poco a poco y mueve el campo. True si hay animación."""
+        a = self.ask
+        changed = a.poll()
+        if a.model_changed:  # el modelo elegido no existía: se usa (y se guarda) el flash más nuevo
+            self.settings.gemini_model = a.model_changed
+            a.model_changed = None
+            self.settings.save(self._path("settings.json"))
+        moving = a.advance(dt) or changed
+        if self.ask_calc is not None and self.ask_calc.pending:
+            self._ask_text_changed(self.ask_edit.text())  # llegaron (o no) las tasas
+            moving = True
+        if self.ask_open and (a.busy or (self.ask_copied_at is not None and now - self.ask_copied_at < 1.5)):
+            moving = True
+        if self.ask_open and getattr(self.probe, "real", False):
+            # Como un lanzador: si el foco se va a otra ventana (y el ratón no está encima), se cierra.
+            # Solo si llegó a tener el foco: si Windows no dejó traerlo al frente, no desaparece solo.
+            if self.isActiveWindow():
+                self._ask_was_active, self._ask_inactive_since = True, None
+            elif self._ask_was_active and not self.shape_rect().contains(QPointF(self.mapFromGlobal(QCursor.pos()))):
+                self._ask_inactive_since = self._ask_inactive_since or now
+                if now - self._ask_inactive_since > 0.5:
+                    self.close_ask()
+        return moving
+
+    def _position_ask_edit(self, force: bool = False) -> None:
+        if not self.ask_open:
+            if self.ask_edit.isVisible():
+                self.ask_edit.hide()
+            return
+        k = self.k()
+        r = ask_view.edit_rect(self.shape_rect(), k).toRect()
+        if self.ask_edit.geometry() != r:
+            self.ask_edit.setGeometry(r)
+        f = font(13.5 * k * PANEL_TEXT, 500)
+        if self.ask_edit.font() != f:
+            self.ask_edit.setFont(f)
+        a = clamp01((self.open.value - 0.45) / 0.45) * clamp01(self.ask_fade.value)
+        if abs(self._ask_fx.opacity() - a) > 0.01 or (a in (0.0, 1.0) and self._ask_fx.opacity() != a):
+            self._ask_fx.setOpacity(a)
+        if not self.ask_edit.isVisible():
+            self.ask_edit.show()
+            self.ask_edit.setFocus()
+
+    # ---- OCR
+
+    def start_ocr(self) -> None:
+        """Capa para elegir una zona de la pantalla; su texto acaba en el portapapeles."""
+        if self._ocr_picker is not None or self._ocr_job is not None:
+            return
+        from .ocr import OcrPicker
+
+        self._ocr_picker = OcrPicker(self._ocr_picked)
+        self._ocr_picker.start()
+
+    def _ocr_picked(self, img) -> None:
+        self._ocr_picker = None
+        if img is None or img.isNull():
+            return
+        from .ocr import OcrJob, recognize
+
+        self._ocr_job = OcrJob(img, getattr(self.probe, "ocr_recognize", None) or recognize)
+        self.show_hud(Hud("scan", "Leyendo texto…", accent=OCR_ACCENT))
+
+    def _ocr_poll(self) -> None:
+        job = self._ocr_job
+        if job is None:
+            return
+        try:
+            kind, value = job.result.get_nowait()
+        except queue.Empty:
+            return
+        self._ocr_job = None
+        if kind == "ok" and value.strip():
+            QApplication.clipboard().setText(value)
+            n = value.count("\n") + 1
+            preview = " ".join(value.split())
+            self.show_hud(Hud("scan", "Texto copiado", sub=preview, card=True, accent=OCR_ACCENT,
+                              right="icon:copy", value=f"{n} línea{'s' if n != 1 else ''}"), restart=True)
+        elif kind == "ok":
+            self.show_hud(Hud("scan", "No encontré texto", sub="Prueba con una zona más grande o más nítida",
+                              card=True, accent="#8e8e93", right="icon-dim:scan"), restart=True)
+        else:
+            self.show_hud(Hud("scan", "OCR no disponible", sub=str(value), card=True, accent="#ff9f0a",
+                              right="icon-dim:scan"), restart=True)
 
     # ---- teclado (gancho): Bloq Mayús y volumen al instante
 
@@ -932,6 +1664,8 @@ class NotchWindow(QWidget):
                 self._det["num"].update(self._num_state)
                 if s.hud_numlock:
                     self.show_hud(numlock_hud(self._num_state), restart=True)
+            elif ev.startswith("hotkey-"):
+                self._on_hotkey(ev[7:])
             elif ev in ("up", "down", "mute"):
                 audio = self.probe.audio()
                 if not audio:
@@ -1231,17 +1965,19 @@ class NotchWindow(QWidget):
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.TextAntialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
         k = self.k()
         s = self.settings
         r = self.shape_rect()
         opn = clamp01(self.open.value)
         classic = s.style == "classic"
         pill_r = r.height() / 2
-        bottom_r = lerp(pill_r, 30 * k, opn)
-        path = notch_path(r, bottom_r, bottom_r if not classic else 0, EAR * k if classic else 0)
+        # Radio y orejas a partir de la escala del panel (fija), no de k(): k cambia de golpe a media
+        # apertura y antes el radio de las esquinas saltaba ~2 px y las orejas otros 2.
+        base = self.base_k()
+        bottom_r = lerp(pill_r, 30 * base * PANEL_SCALE, opn)
+        ear = lerp(EAR * base, EAR * base * PANEL_SCALE, opn) if classic else 0
+        path = notch_path(r, bottom_r, bottom_r if not classic else 0, ear)
 
         alpha = 250
         if opn > 0 and s.glass:
@@ -1256,13 +1992,17 @@ class NotchWindow(QWidget):
 
         p.save()
         p.setClipPath(path)
-        if kind in ("eyes", "wave") and pill_alpha > 0:
-            self._paint_glow(p, r, pill_alpha)
+        now = time.monotonic()
+        x = ease_out_cubic((now - self._xfade[2]) / XFADE_S) if self._xfade else 1.0
+        # El resplandor de la mascota se funde junto con los ojos (antes desaparecía de golpe al
+        # terminar el saludo y se veía un parpadeo).
+        mascot = ("eyes", "wave")
+        glow = (x if kind in mascot else 0.0) + (1 - x if self._xfade and self._xfade[0] in mascot else 0.0)
+        if glow > 0.001 and pill_alpha > 0:
+            self._paint_glow(p, r, pill_alpha * min(1.0, glow))
         hits: list = []
         if pill_alpha > 0.01:
             k = self.base_k()  # la píldora nunca usa la escala del panel
-            now = time.monotonic()
-            x = ease_out_cubic((now - self._xfade[2]) / XFADE_S) if self._xfade else 1.0
             if self._xfade and x < 1:
                 # lo anterior se desvanece subiendo; lo nuevo aparece desde abajo
                 pk, pp = self._xfade[0], self._xfade[1]
@@ -1299,6 +2039,7 @@ class NotchWindow(QWidget):
             img.setDevicePixelRatio(dpr)
             img.fill(Qt.transparent)
             gp = QPainter(img)
+            gp.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
             g = QLinearGradient(0, 0, w, 0)
             g.setColorAt(0.0, QColor("#22d3ee"))
             g.setColorAt(0.5, QColor("#3b6cf6"))
@@ -1332,6 +2073,7 @@ class NotchWindow(QWidget):
         if kind == "eyes":
             self._paint_eyes(ui, r)
         elif kind == "wave":
+            # Con 0 (saludo acabado, aún en el fundido de salida) siguen los ojos felices, sin mano.
             self._paint_eyes(ui, r, waving=max(0.0, self._wave_until - time.monotonic()))
         elif kind in ("status", "minimal"):
             self._paint_status(ui, r, payload, minimal=kind == "minimal")
@@ -1419,29 +2161,43 @@ class NotchWindow(QWidget):
         return n.app, n.title or n.app, (n.body if self.feed.preview and n.body else "")
 
     def _paint_notif(self, ui: Ui, r: QRectF, n: Notification) -> None:
-        """Aviso al llegar: logo de la app con rebote, halo y una onda de su color; nombre de la app en su
-        color, título y (con vista previa) el mensaje, en cascada."""
+        """Aviso al llegar, tranquilo: el logo de la app aparece con un fundido y un leve crecimiento (sin
+        rebote ni ondas); quién lo envía (título) y qué dijo (si hay vista previa) suben y se funden en
+        cascada. Al pasar el ratón se ilumina y una flecha indica que un clic abre la app."""
         k = ui.k
+        p = ui.p
         t = self._anim_t()
         img, accent = self.app_brand(n)
-        pop = ease_out_back(t / 0.42)
-        c = QPointF(r.left() + 36 * k, r.center().y() + 2 * k)
-        size = 38 * k * max(0.0, pop)
-        self._ripple(ui, c, 20 * k, 32 * k, accent, t, 1.2, 1)
-        if size > 1:
-            ui.app_badge(QRectF(c.x() - size / 2, c.y() - size / 2, size, size), img, accent, n.app,
-                         glow=clamp01(t / 0.4))
-        tx = c.x() + 32 * k
-        tw = r.right() - 22 * k - tx
-        a1, a2, a3 = stagger(t, 1, 0.07, 0.32), stagger(t, 2, 0.07, 0.32), stagger(t, 3, 0.07, 0.36)
+        hv = ui.h("notif-open")
+        if hv > 0.01:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, int(16 * hv * ui.alpha)))
+            p.drawRoundedRect(r.adjusted(6 * k, 6 * k, -6 * k, -6 * k), r.height() / 2 - 6 * k, r.height() / 2 - 6 * k)
+        e = ease_out_cubic(t / 0.5)
+        c = QPointF(r.left() + 36 * k, r.center().y())
+        size = 36 * k * (0.86 + 0.14 * e)
+        badge = ui.derive(ui.alpha * clamp01(t / 0.3))
+        badge.app_badge(QRectF(c.x() - size / 2, c.y() - size / 2, size, size), img, accent, n.app, glow=0.5 * e)
+        tx = c.x() + 30 * k
+        right = r.right() - 24 * k - 14 * k  # sitio para la flecha de abrir
+        a1, a2 = stagger(t, 1, 0.08, 0.42), stagger(t, 2, 0.08, 0.46)
         app, title, body = self.notif_lines(n)
-        top = r.top() + (12 if body else 17) * k
-        ui.text(QRectF(tx - 10 * k * (1 - a1), top, tw - 44 * k, 16 * k), app, 11.5, 650, accent, a1)
-        ui.text(QRectF(r.right() - 64 * k, top, 42 * k, 16 * k), "ahora", 11, 500, "white", 0.45 * a1,
+        meta = f"{app} · ahora" if body else "ahora"
+        fm = ui.font(10.5, 600)
+        mw = text_width(meta, fm) + 4
+        y1 = r.top() + 13 * k
+        rise1, rise2 = 5 * k * (1 - a1), 5 * k * (1 - a2)
+        ui.text(QRectF(tx, y1 + rise1, max(10.0, right - tx - mw - 8 * k), 20 * k), title, 14.5, 650, "white", a1)
+        ui.text(QRectF(right - mw, y1 + rise1, mw, 20 * k), meta, 10.5, 600, "white", 0.42 * a1,
                 Qt.AlignRight | Qt.AlignVCenter)
-        ui.text(QRectF(tx - 10 * k * (1 - a2), top + 16 * k, tw, 21 * k), title, 15, 650, "white", a2)
-        if body:
-            ui.text(QRectF(tx - 10 * k * (1 - a3), top + 36 * k, tw, 17 * k), body, 12, 500, "white", 0.6 * a3)
+        second = body if body else app
+        ui.text(QRectF(tx, y1 + 21 * k + rise2, right - tx, 18 * k), second, 12.5, 500,
+                "white" if body else accent, (0.66 if body else 0.85) * a2)
+        if hv > 0.02:
+            isz = 14 * k
+            ui.icon("chevron-right", QRectF(r.right() - 26 * k - isz / 2, r.center().y() - isz / 2, isz, isz),
+                    "white", 0.7 * hv)
+        ui.hit("notif-open", r)
 
     def _paint_card(self, ui: Ui, r: QRectF, hud: Hud) -> None:
         """Tarjeta grande: círculo con rebote y ondas, texto en cascada, indicador derecho animado."""
@@ -1545,21 +2301,26 @@ class NotchWindow(QWidget):
         ui.text(QRectF(r.left(), r.top(), r.width(), r.height()), clock, 13.5, 700, "white", 1, Qt.AlignCenter)
         self._equalizer(ui, r.right() - 18 * k, r.center().y(), m.playing, "white")
 
-    def _paint_eyes(self, ui: Ui, r: QRectF, waving: float = 0.0) -> None:
+    def _paint_eyes(self, ui: Ui, r: QRectF, waving: float | None = None) -> None:
         """Ojos de la mascota. Miran con sacadas amplias, respiran (suben y bajan), se estiran un poco al
-        saltar de un punto a otro. Con `waving` > 0 saludan: ojos felices y una mano que se agita."""
+        saltar de un punto a otro. Con `waving` (segundos que quedan de saludo) saludan: ojos felices,
+        mirando al frente, y una mano que se agita."""
         k = ui.k
         p = ui.p
         now = time.monotonic()
         t = now - (self._idle_since or now)
         eyes = eyes_at(t, self._idle_fn())
-        mood = "happy" if waving > 0 else eyes.mood
+        mood = "happy" if waving is not None else eyes.mood
+        look_x, look_y = (0.0, -0.2) if waving is not None else (eyes.look_x, eyes.look_y)
         breathe = 1.2 * k * math.sin(now * 1.7)
-        cx = r.center().x() + eyes.look_x * 10 * k
-        cy = r.center().y() - 3 * k + eyes.look_y * 5 * k + breathe
-        # velocidad de la mirada → los ojos se estiran un poco en la dirección del salto
-        speed = abs(eyes.look_x - self._last_look_x)
-        self._last_look_x = eyes.look_x
+        cx = r.center().x() + look_x * 10 * k
+        cy = r.center().y() - 3 * k + look_y * 5 * k + breathe
+        # velocidad de la mirada → los ojos se estiran un poco en la dirección del salto. Por segundo,
+        # no por frame: antes a 165 Hz se estiraban casi 3 veces menos que a 60 Hz.
+        dt = max(1e-3, now - getattr(self, "_last_look_t", now - 1 / 60))
+        self._last_look_t = now
+        speed = abs(look_x - self._last_look_x) / dt / 60
+        self._last_look_x = look_x
         stretch = min(0.35, speed * 6)
         for dx in (-15 * k, 15 * k):
             ex = cx + dx
@@ -1581,24 +2342,41 @@ class NotchWindow(QWidget):
                                   (w + 2 * grow) / 2, min((w + 2 * grow) / 2, (h + 2 * grow) / 2))
             p.setBrush(color("white", ui.alpha))
             p.drawRoundedRect(QRectF(ex - w / 2, top, w, h), w / 2, min(w / 2, h / 2))
-        if waving > 0:
-            # mano que entra con rebote junto a los ojos y se agita (cada vez menos) desde la muñeca
-            pop = ease_out_back(clamp01((WAVE_S - waving) / 0.35))
-            fade = clamp01(waving / 0.3)
-            size = 22 * k * max(0.0, pop)
-            if size > 0.5:
-                wrist = QPointF(cx + 42 * k, cy + 9 * k)
-                angle = 24 * math.sin((WAVE_S - waving) * 13) * clamp01(waving / WAVE_S + 0.3)
-                p.save()
-                p.translate(wrist)
-                p.rotate(angle)
-                ui_hand = Ui(p, k, self._hover_amt, ui.alpha * fade)
-                ui_hand.icon("hand", QRectF(-size / 2, -size, size, size), "#ffcc4d")
-                p.restore()
+        if waving:
+            self._paint_wave_hand(ui, QPointF(cx + 45 * k, cy + 12 * k), WAVE_S - waving)
+
+    def _paint_wave_hand(self, ui: Ui, wrist: QPointF, elapsed: float) -> None:
+        """Mano del saludo, girando desde la muñeca (`wrist`). La pose sale de `wave_hand`."""
+        scale, alpha, angle, drop = wave_hand(elapsed)
+        size = 28 * ui.k * scale
+        if size < 0.5 or alpha <= 0.0:
+            return
+        p = ui.p
+        wx, wy = HAND_WRIST
+        p.save()
+        p.translate(wrist.x(), wrist.y() + 10 * ui.k * drop)
+        p.rotate(angle)
+        hand = ui.derive(ui.alpha * alpha)
+        hand.isc = 1.0  # el icono se coloca respecto a la muñeca: sin crecer desde su centro
+        hand.icon("hand", QRectF(-size * wx / 24, -size * wy / 24, size, size), "#ffcc4d")
+        p.restore()
 
     # ---- panel
 
     def _paint_panel(self, ui: Ui, R: QRectF) -> None:
+        """Páginas o Pregunta, con un fundido entre las dos vistas."""
+        f = clamp01(self.ask_fade.value)
+        if f < 0.99:
+            sub = ui.derive(ui.alpha * (1 - f)) if f > 0.01 else ui
+            self._paint_pages(sub, R)
+            if sub is not ui:
+                ui.hits.extend(sub.hits)
+        if f > 0.01:
+            sub = ui.derive(ui.alpha * f)
+            ask_view.paint_ask(sub, R, self, time.monotonic())
+            ui.hits.extend(sub.hits)
+
+    def _paint_pages(self, ui: Ui, R: QRectF) -> None:
         k = ui.k
         p = ui.p
         pages = self.pages()
@@ -1620,13 +2398,14 @@ class NotchWindow(QWidget):
                     ui.text(QRectF(x + tw, R.top() + 10 * k, 140 * k, 24 * k), page.accent_word, 16, 700,
                             page.accent, a)
 
-        # centro: anillo + fecha + hora
+        # centro: anillo + fecha + hora (cada una se puede ocultar en Ajustes → Apariencia)
         wall = datetime.now()
-        date = f"{DAYS[wall.weekday()]} {wall.day} {MONTHS[wall.month - 1]}"  # sin año: más corto
-        clock = wall.strftime("%H:%M")
+        date, clock = self.header_texts(wall)
         fd, fc = ui.font(13, 500), ui.font(14, 700)
         ring = self._ring_now()
-        total = text_width(date, fd) + 10 * k + text_width(clock, fc) + (26 * k if ring else 0)
+        dw = text_width(date, fd) if date else 0.0
+        cw = text_width(clock, fc) if clock else 0.0
+        total = dw + cw + (10 * k if date and clock else 0) + (26 * k if ring else 0)
         x = R.center().x() - total / 2
         # Nunca encima del título (ni de "Vaciar"): si choca, se corre a la derecha.
         x = max(x, self._title_end(ui, R) + 14 * k)
@@ -1634,9 +2413,11 @@ class NotchWindow(QWidget):
         if ring:
             ui.ring(QPointF(x + 9 * k, cy), 8.5 * k, clamp01(self.ring_fill.value), ring[1], 3.2 * k)
             x += 26 * k
-        ui.text(QRectF(x, cy - 10 * k, text_width(date, fd) + 4, 20 * k), date, 13, 500)
-        x += text_width(date, fd) + 10 * k
-        ui.text(QRectF(x, cy - 10 * k, text_width(clock, fc) + 4, 20 * k), clock, 14, 700)
+        if date:
+            ui.text(QRectF(x, cy - 10 * k, dw + 4, 20 * k), date, 13, 500)
+            x += dw + 10 * k
+        if clock:
+            ui.text(QRectF(x, cy - 10 * k, cw + 4, 20 * k), clock, 14, 700)
 
         # derecha de la cabecera: selector Archivos/Copiados en el Estante; si suena música, ecualizador
         if self.page_key() == "shelf" and self.settings.clipboard_on:
@@ -1654,8 +2435,7 @@ class NotchWindow(QWidget):
                 self._equalizer(ui, R.right() - 22 * k, R.top() + 22 * k, True, "white", 4)
         # "Vaciar" junto al título del Estante (archivos o copiados, según la vista)
         if self.page_key() == "shelf" and abs(self.page_pos.value - self.page) < 0.3:
-            clip_view = self.settings.clipboard_on and self.shelf_view == "clip"
-            if (self.clips.items if clip_view else self.shelf.paths):
+            if self._can_clear():
                 tw = text_width("Estante", ui.font(16, 700))
                 ui.button("s-clear", QRectF(R.left() + 26 * k + tw + 12 * k, R.top() + 10 * k, self._clear_w(ui), 24 * k),
                           None, "Vaciar", bg_alpha=0.14)
@@ -1682,7 +2462,9 @@ class NotchWindow(QWidget):
                     continue
                 a = (1 - abs(d)) ** 1.6
                 p.save()
-                p.setClipRect(R.adjusted(40 * k, 40 * k, -40 * k, -22 * k))
+                # Widgets necesita algo más de margen: el resplandor del clima no debe cortarse en seco.
+                m = (36, 37, 17) if page.key == "widgets" else (40, 40, 22)
+                p.setClipRect(R.adjusted(m[0] * k, m[1] * k, -m[0] * k, -m[2] * k))
                 p.translate(d * C.width() * 0.45, 0)
                 sub = ui.derive(ui.alpha * a)
                 page.paint(sub, C, self, now)
@@ -1692,6 +2474,12 @@ class NotchWindow(QWidget):
 
         self._paint_dots(ui, R, pages, pos)
 
+    def header_texts(self, wall: datetime) -> tuple[str, str]:
+        """(fecha, hora) de la cabecera del panel abierto; "" si está oculta en Ajustes."""
+        s = self.settings
+        date = f"{DAYS[wall.weekday()]} {wall.day} {MONTHS[wall.month - 1]}" if s.show_date else ""  # sin año
+        return date, wall.strftime("%H:%M") if s.show_clock else ""
+
     def _title_end(self, ui: Ui, R: QRectF) -> float:
         """Borde derecho del título de la página actual (y del botón "Vaciar" del Estante)."""
         k = ui.k
@@ -1700,11 +2488,20 @@ class NotchWindow(QWidget):
             return R.left()
         f = ui.font(16, 700)
         end = R.left() + 26 * k + text_width(page.title + (" " + page.accent_word if page.accent_word else ""), f)
-        if page.key == "shelf":
-            clip_view = self.settings.clipboard_on and self.shelf_view == "clip"
-            if self.clips.items if clip_view else self.shelf.paths:
-                end += 12 * k + self._clear_w(ui)
+        if page.key == "shelf" and self._can_clear():
+            end += 12 * k + self._clear_w(ui)
         return end
+
+    def _can_clear(self) -> bool:
+        """Si el Estante muestra "Vaciar": hay archivos, o copiados sin fijar en la vista "Todo"
+        (los fijados no se vacían, así que en la vista de fijados no aparece)."""
+        if self.settings.clipboard_on and self.shelf_view == "clip":
+            return self.clip_filter == "all" and len(self.clips.items) > len(self.clips.pinned)
+        return bool(self.shelf.paths)
+
+    def clip_items(self) -> list[str]:
+        """Tarjetas del portapapeles que se ven ahora (todas o solo las fijadas)."""
+        return self.clips.view(self.clip_filter == "pinned")
 
     @staticmethod
     def _clear_w(ui: Ui) -> float:
@@ -1746,8 +2543,7 @@ class NotchWindow(QWidget):
                 sub.button(f"bar-{i}", r, page.icon, bg_alpha=0,
                            icon_color=page.accent if i == self.page else "white")
             sep = x0 + n * 32 * k + 2 * k
-            p.setPen(QColor(255, 255, 255, int(50 * b * ui.alpha)))
-            p.drawLine(QPointF(sep, cy - 8 * k), QPointF(sep, cy + 8 * k))
+            ui.hairline(QPointF(sep, cy - 8 * k), QPointF(sep, cy + 8 * k), QColor(255, 255, 255, int(60 * b * ui.alpha)))
             sub.button("bar-settings", QRectF(sep + 8 * k, cy - 13 * k, 26 * k, 26 * k), "gear", bg_alpha=0)
             ui.hits.extend(sub.hits)
 
@@ -1765,9 +2561,10 @@ class NotchWindow(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position()
-        if self.settings.open_on == "click" and self._mode is Mode.PILL:
+        hit = self._hit_at(pos)
+        if self.settings.open_on == "click" and self._mode is Mode.PILL and hit != "notif-open":
             self._click_open = True
-        self._press = (self._hit_at(pos), pos, event.button())
+        self._press = (hit, pos, event.button())
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if not self._press:
@@ -1792,21 +2589,31 @@ class NotchWindow(QWidget):
         if self._mode is not Mode.EXPANDED:
             return
         d = event.angleDelta()
+        if self.ask_open:  # la rueda desplaza la respuesta
+            step = d.y() if abs(d.y()) >= abs(d.x()) else d.x()
+            target = max(0.0, min(self.ask_max_scroll, self.ask_scroll.target - step / 120 * 42 * self.k()))
+            self.ask_scroll.set(target)
+            self.ask_stick_bottom = target >= self.ask_max_scroll - 1
+            return
         over = self._hit_at(event.position()) or ""
         if self.page_key() == "todo" and abs(d.y()) >= abs(d.x()) and (over.startswith("t-") or self._in_todo_card(event.position())):
-            n = len(self.todo.tasks)
+            n = len(self.todo.tasks) + len(self.todo_events())
             self.todo_scroll = max(0, min(max(0, n - 4), self.todo_scroll + (1 if d.y() < 0 else -1)))
             self.update()
             return
-        if self.page_key() == "shelf" and (over == "s-zone" or over.startswith(("s-file-", "s-clip-"))):
+        if self.page_key() == "shelf" and (over == "s-zone" or over.startswith(("s-file-", "s-clip-", "s-pin-"))):
             # La rueda mueve la tira del Estante (archivos o copiados), no cambia de página.
             step = d.x() if abs(d.x()) > abs(d.y()) else d.y()
             self._scroll_shelf(-step / 120 * 110 * self.k())
             return
         self._wheel_acc += d.x() if abs(d.x()) > abs(d.y()) else d.y()
         if abs(self._wheel_acc) >= 120:
-            self.go_page(self.page + (1 if self._wheel_acc < 0 else -1))
+            step = 1 if self._wheel_acc < 0 else -1
             self._wheel_acc = 0
+            # En Widgets la rueda desplaza el carrusel; al llegar al borde, la siguiente cambia de página.
+            if self.page_key() == "widgets" and self.scroll_widgets(step):
+                return
+            self.go_page(self.page + step)
 
     def _in_todo_card(self, pos: QPointF) -> bool:
         r = self._todo_card_rect()
@@ -1825,7 +2632,18 @@ class NotchWindow(QWidget):
         right = button == Qt.RightButton
         if self.editing_task is not None and id_ not in ("t-save", "t-cancel"):
             self._task_cancel()  # pulsar cualquier otra cosa cierra el cuadro de texto
-        if id_ == "t-save":
+        if id_.startswith("ask-"):
+            self._ask_action(id_)
+        elif id_ == "notif-open":
+            ov = self._overlay
+            if ov is not None and ov[0] == "notif":
+                self._open_notification(ov[1])
+                self._overlay = None  # el aviso se va al abrir la app
+        elif id_.startswith("n-open-"):
+            i = int(id_[7:])
+            if i < len(self.feed.items):
+                self._open_notification(self.feed.items[i])
+        elif id_ == "t-save":
             self._task_commit()
         elif id_ == "t-cancel":
             self._task_cancel()
@@ -1834,9 +2652,18 @@ class NotchWindow(QWidget):
             self.todo_sel = None
             self._save_todo()
         elif id_ == "nav-prev":
-            self.go_page(self.page - 1)
+            # En Widgets las flechas mueven primero el carrusel; en el borde, cambian de página.
+            if not (self.page_key() == "widgets" and self.scroll_widgets(-1)):
+                self.go_page(self.page - 1)
         elif id_ == "nav-next":
-            self.go_page(self.page + 1)
+            if not (self.page_key() == "widgets" and self.scroll_widgets(1)):
+                self.go_page(self.page + 1)
+        elif id_ == "wg-week":
+            self.go_key("todo")
+        elif id_ == "wg-battery":
+            QDesktopServices.openUrl(QUrl("ms-settings:batterysaver"))
+        elif id_ == "wg-weather":
+            self.open_settings("Widgets")
         elif id_.startswith("bar-") and id_ != "bar-settings":
             self.go_page(int(id_[4:]))
         elif id_ == "bar-settings":
@@ -1900,11 +2727,23 @@ class NotchWindow(QWidget):
             else:
                 self.shelf.clear()
                 self._shelf_changed()
-        elif id_.startswith("s-clip-"):
+        elif id_ in ("cf-all", "cf-pinned"):
+            self.clip_filter = "pinned" if id_ == "cf-pinned" else "all"
+            self.clip_scroll.set(0.0)
+        elif id_.startswith("s-pin-"):  # fija o desfija la tarjeta, sin copiarla
+            items = self.clip_items()
             i = int(id_.rsplit("-", 1)[1])
-            QApplication.clipboard().setText(self.clips.items[i])
-            self.copied_flash = (0, time.monotonic())  # al volver a copiarlo pasa a ser el primero
-            self.show_toast("Copiado al portapapeles")
+            if i < len(items):
+                self.clips.toggle_pin(items[i])
+                self._save_clips()
+                self._scroll_shelf(0)  # si la tira se acortó, que no quede fuera de límites
+        elif id_.startswith("s-clip-"):
+            items = self.clip_items()
+            i = int(id_.rsplit("-", 1)[1])
+            if i < len(items):
+                QApplication.clipboard().setText(items[i])
+                self.copied_flash = (items[i], time.monotonic())
+                self.show_toast("Copiado al portapapeles")
         # tareas
         elif id_ == "t-add":
             self._task_begin("add")
@@ -1922,12 +2761,52 @@ class NotchWindow(QWidget):
             else:
                 self.todo_sel = None if self.todo_sel == i else i
         elif id_ == "t-calendar":
-            keys = [p.key for p in self.pages()]
-            if "today" in keys:
-                self.go_page(keys.index("today"))
+            self.go_key("today")
         elif id_ == "n-clear":
             self.feed.clear()
         self.update()
+
+    def _ask_action(self, id_: str) -> None:
+        if id_ == "ask-close":
+            self.close_ask()
+        elif id_ == "ask-mode-ask":
+            self._ask_set_mode("ask")
+        elif id_ == "ask-mode-tr":
+            self._ask_set_mode("translate")
+        elif id_ == "ask-send":
+            self._ask_submit()
+        elif id_ == "ask-copy":
+            self._ask_copy(self.ask_copy_text())
+        elif id_ == "ask-calc-copy" and self.ask_calc is not None:
+            self._ask_copy(self.ask_calc.value)
+        elif id_ == "ask-clear":
+            self.ask.clear()
+            self.ask_scroll.snap(0.0)
+            self.ask_stick_bottom = True
+        elif id_ == "ask-settings":
+            self.open_settings("Pregunta")
+        elif id_ in ("ask-tgt-prev", "ask-tgt-next"):
+            targets = ask_view.TARGETS
+            cur = self.settings.translate_target
+            i = targets.index(cur) if cur in targets else 0
+            self._set_setting("translate_target", targets[(i + (1 if id_ == "ask-tgt-next" else -1)) % len(targets)])
+            tr = self.ask.translation
+            if tr is not None and tr.source and self.settings.gemini_key:  # se vuelve a traducir al nuevo idioma
+                s = self.settings
+                endpoint = s.gemini_endpoint or ("vertex" if s.gemini_vertex else "aistudio")
+                self.ask.translate(tr.source, s.translate_target, s.gemini_key, endpoint, s.gemini_model)
+        if self.ask_open and not self.ask_edit.hasFocus():
+            self.ask_edit.setFocus()
+
+    def _open_notification(self, n: Notification) -> None:
+        fn = getattr(self.probe, "activate_app", None)
+        if fn is not None:
+            fn(n.aumid, n.app)
+
+    def todo_events(self) -> list:
+        """Eventos del calendario de hoy que se ven en la tarjeta de Tareas (solo lectura)."""
+        return sorted(ics.events_on(self.calendar_events(), datetime.now().date()),
+                      key=lambda e: (not e.all_day, e.start))  # primero los de todo el día
 
     # ---- edición de tareas
 
@@ -1992,10 +2871,12 @@ class NotchWindow(QWidget):
         mime.setUrls([QUrl.fromLocalFile(str(path))])
         drag = QDrag(self)
         drag.setMimeData(mime)
-        pix = QPixmap(160, 36)
+        dpr = self.devicePixelRatioF()
+        pix = QPixmap(round(160 * dpr), round(36 * dpr))  # al tamaño físico: nítida con escala 125/150 %
+        pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.transparent)
         pp = QPainter(pix)
-        pp.setRenderHint(QPainter.Antialiasing)
+        pp.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
         pp.setBrush(QColor(30, 30, 32, 235))
         pp.setPen(Qt.NoPen)
         pp.drawRoundedRect(QRectF(0, 0, 160, 36), 10, 10)
@@ -2010,8 +2891,7 @@ class NotchWindow(QWidget):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
             self._dragging_in = True
-            keys = [p.key for p in self.pages()]
-            self.go_page(keys.index("shelf"))
+            self.go_key("shelf")
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
         if event.mimeData().hasUrls():
@@ -2041,7 +2921,7 @@ class NotchWindow(QWidget):
         C = R.adjusted(48 * k, 46 * k, -48 * k, -30 * k)
         strip_w = shelf_strip(C, k).width()
         files = shelf_max_scroll(len(self.shelf.paths), strip_w, k)
-        n = len(self.clips.items)
+        n = len(self.clip_items())
         clips = max(0.0, n * (CLIP_CARD_W + CLIP_CARD_GAP) * k - CLIP_CARD_GAP * k - C.width())
         return files, clips
 
@@ -2061,12 +2941,20 @@ class NotchWindow(QWidget):
         mime = QApplication.clipboard().mimeData()
         if mime is None or is_sensitive_clipboard(mime.formats(), lambda f: mime.data(f).data()):
             return
-        if self.clips.push(QApplication.clipboard().text()):
-            if self.settings.clipboard_remember:
-                self.clips.save(self._path("clipboard.json"))
+        text = QApplication.clipboard().text()
+        if self.clips.push(text):
+            self._save_clips(pins=self.clips.is_pinned(text))  # un fijado copiado otra vez cambia su hora
             self.update()
 
+    def _save_clips(self, pins: bool = True) -> None:
+        """Historial a disco solo si se recuerda; los fijados, siempre."""
+        if self.settings.clipboard_remember:
+            self.clips.save(self._path("clipboard.json"))
+        if pins:
+            self.clips.save_pins(self._path(CLIP_PINS_FILE))
+
     def _clip_clear(self) -> None:
+        """Vacía el historial; los fijados se quedan (y siguen guardados)."""
         self.clips.clear()
         self._path("clipboard.json").unlink(missing_ok=True)
 

@@ -10,12 +10,28 @@ import math
 
 
 class Spring:
-    def __init__(self, value: float = 0.0, stiffness: float = 260.0, damping_ratio: float = 0.82) -> None:
+    def __init__(self, value: float = 0.0, stiffness: float = 260.0, damping_ratio: float = 0.82,
+                 precision: float = 1e-3) -> None:
         self.value = value
         self.target = value
         self.velocity = 0.0
-        self.k = stiffness
-        self.c = 2 * damping_ratio * math.sqrt(stiffness)
+        self.damping_ratio = damping_ratio
+        self.c = 0.0
+        self.k = stiffness  # fija también la amortiguación (ver la propiedad)
+        # Distancia al destino a partir de la cual se da por llegado. Para muelles en píxeles basta con
+        # centésimas: seguir moviendo milésimas invisibles solo gastaba frames.
+        self.precision = precision
+
+    @property
+    def k(self) -> float:
+        return self._k
+
+    @k.setter
+    def k(self, stiffness: float) -> None:
+        # Al cambiar la rigidez (animación "rápida") se recalcula la amortiguación: si no, la proporción
+        # cambiaba y el muelle pasaba a rebotar más de la cuenta.
+        self._k = stiffness
+        self.c = 2 * self.damping_ratio * math.sqrt(stiffness)
 
     def set(self, target: float) -> None:
         self.target = target
@@ -26,14 +42,16 @@ class Spring:
 
     @property
     def settled(self) -> bool:
-        return abs(self.target - self.value) < 1e-3 and abs(self.velocity) < 1e-2
+        return abs(self.target - self.value) < self.precision and abs(self.velocity) < self.precision * 10
 
     def step(self, dt: float) -> float:
-        dt = max(0.0, min(dt, 0.05))  # una pausa larga no debe lanzar el muelle
-        n = max(1, int(dt / 0.004) + 1)
+        # Tiempo real: el muelle avanza lo que de verdad pasó (con 60, 144 o 165 Hz llega igual).
+        # Una pausa muy larga (> 0,1 s) se recorta para no lanzarlo de golpe.
+        dt = max(0.0, min(dt, 0.1))
+        n = max(1, int(dt / 0.004) + 1)  # pasos internos de ≤ 4 ms: estable aunque el frame tarde
         h = dt / n
         for _ in range(n):
-            a = self.k * (self.target - self.value) - self.c * self.velocity
+            a = self._k * (self.target - self.value) - self.c * self.velocity
             self.velocity += a * h
             self.value += self.velocity * h
         if self.settled:

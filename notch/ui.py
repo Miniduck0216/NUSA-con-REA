@@ -6,8 +6,21 @@ La ventana usa esas zonas para hover, clic y arrastre.
 
 from __future__ import annotations
 
+import math
+from collections import OrderedDict
+
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
 
 from .icons import draw_icon
 
@@ -41,10 +54,124 @@ def _metrics(f: QFont) -> tuple[QFontMetricsF, tuple[int, int]]:
     return m, key
 
 
+_COLORS: dict[str, QColor] = {}
+
+
 def color(c: str | QColor, alpha: float = 1.0) -> QColor:
-    q = QColor(c)
+    if isinstance(c, str):  # interpretar "#rrggbb" cada vez costaba: se guarda ya interpretado
+        base = _COLORS.get(c)
+        if base is None:
+            base = _COLORS[c] = QColor(c)
+        q = QColor(base)
+    else:
+        q = QColor(c)
     q.setAlphaF(max(0.0, min(1.0, q.alphaF() * alpha)))
     return q
+
+
+def device_ratio(p: QPainter) -> float:
+    """Píxeles físicos por píxel lógico del dispositivo del pintor (1,25 / 1,5 con la escala de Windows)."""
+    dev = p.device()
+    return dev.devicePixelRatioF() if dev is not None else 1.0
+
+
+def crisp(v: float, dpr: float, width_px: int = 1) -> float:
+    """Coordenada lógica alineada a la rejilla física para una línea de `width_px` píxeles físicos:
+    la línea cae justo sobre píxeles en vez de repartirse en dos grises borrosos."""
+    dev = v * dpr
+    dev = (math.floor(dev) + 0.5) if width_px % 2 else round(dev)
+    return dev / dpr
+
+
+# ---- imágenes ya escaladas al tamaño físico (portadas, logos, iconos de archivos)
+
+_SCALED: OrderedDict = OrderedDict()
+_SCALED_MAX = 48
+
+
+def scaled_pixmap(src: QImage | QPixmap, w_px: int, h_px: int, crop: bool = True) -> QPixmap:
+    """`src` reducida con buen filtro (Qt.SmoothTransformation, que promedia) a w_px×h_px físicos.
+
+    Antes se dibujaba la imagen original reescalándola en cada frame con interpolación bilineal:
+    al reducir mucho (una portada de 600 px a 56) se saltaba píxeles y se veía granulada, y además
+    costaba tiempo en cada frame. Ahora se escala una vez y se guarda (LRU). El tamaño se redondea
+    hacia arriba a múltiplos de 4 px para que una animación de tamaño no rehaga la imagen en cada
+    frame; la pequeña diferencia la ajusta el pintor al dibujar (casi 1:1, sin pérdida visible)."""
+    w_px = max(4, -(-int(w_px) // 4) * 4)
+    h_px = max(4, -(-int(h_px) // 4) * 4)
+    key = (src.cacheKey(), w_px, h_px, crop)
+    pix = _SCALED.get(key)
+    if pix is not None:
+        _SCALED.move_to_end(key)
+        return pix
+    img = src.toImage() if isinstance(src, QPixmap) else src
+    if crop:  # recorte centrado al aspecto del destino
+        sw, sh = img.width(), img.height()
+        if sw * h_px > sh * w_px:
+            cw = round(sh * w_px / h_px)
+            img = img.copy((sw - cw) // 2, 0, cw, sh)
+        elif sw * h_px < sh * w_px:
+            ch = round(sw * h_px / w_px)
+            img = img.copy(0, (sh - ch) // 2, sw, ch)
+        img = img.scaled(w_px, h_px, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    else:
+        img = img.scaled(w_px, h_px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    pix = QPixmap.fromImage(img)
+    _SCALED[key] = pix
+    if len(_SCALED) > _SCALED_MAX:
+        _SCALED.popitem(last=False)
+    return pix
+
+
+def draw_scaled(p: QPainter, rect: QRectF, src: QImage | QPixmap, crop: bool = True) -> None:
+    """Dibuja `src` en `rect` desde la copia ya escalada al tamaño físico (recortada o encajada)."""
+    if src is None or src.isNull() or rect.width() <= 0 or rect.height() <= 0:
+        return
+    scale = device_ratio(p) * max(abs(p.transform().m11()), 1e-6)
+    pix = scaled_pixmap(src, round(rect.width() * scale), round(rect.height() * scale), crop)
+    if crop:
+        p.drawPixmap(rect, pix, QRectF(pix.rect()))
+        return
+    pw, ph = pix.width() / scale, pix.height() / scale  # encajada y centrada, conservando el aspecto
+    f = min(rect.width() / pw, rect.height() / ph)
+    target = QRectF(rect.center().x() - pw * f / 2, rect.center().y() - ph * f / 2, pw * f, ph * f)
+    p.drawPixmap(target, pix, QRectF(pix.rect()))
+
+
+_GLOWS: OrderedDict = OrderedDict()
+
+
+def soft_glow(w: float, h: float, radius: float, spread: float, rgb: tuple, dpr: float) -> QImage:
+    """Resplandor difuso con forma de rectángulo redondeado: w×h lógicos más `spread` de difuminado
+    alrededor, pintado al tamaño físico y guardado. Capas concéntricas muy tenues (una por píxel
+    físico): el borde se desvanece sin escalones. El color se cuantiza para reutilizar imágenes
+    durante los fundidos de color."""
+    q = tuple(int(c) // 3 * 3 for c in rgb)
+    key = (round(w), round(h), round(radius), round(spread), q, round(dpr, 3))
+    img = _GLOWS.get(key)
+    if img is not None:
+        _GLOWS.move_to_end(key)
+        return img
+    tw, th = w + 2 * spread, h + 2 * spread
+    img = QImage(max(1, round(tw * dpr)), max(1, round(th * dpr)), QImage.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.transparent)
+    g = QPainter(img)
+    g.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+    g.setPen(Qt.NoPen)
+    n = max(8, int(spread * dpr))
+    # Cada capa añade un poco; en el centro se acumulan todas (≈ 80 % de opacidad).
+    layer = 1 - 0.2 ** (1 / n)
+    for i in range(n):
+        grow = spread * (1 - i / (n - 1))
+        g.setBrush(QColor(q[0], q[1], q[2], max(1, round(255 * layer))))
+        g.drawRoundedRect(QRectF(spread - grow, spread - grow, w + 2 * grow, h + 2 * grow),
+                          radius + grow, radius + grow)
+    g.end()
+    _GLOWS[key] = img
+    if len(_GLOWS) > 24:
+        _GLOWS.popitem(last=False)
+    return img
 
 
 def elide(text: str, f: QFont, width: float) -> str:
@@ -117,6 +244,26 @@ class Ui:
 
     def s(self, v: float) -> float:
         return v * self.k
+
+    @property
+    def dpr(self) -> float:
+        return device_ratio(self.p)
+
+    def hairline(self, a: QPointF, b: QPointF, c: QColor) -> None:
+        """Línea de 1 píxel físico alineada a la rejilla: nítida a 100 %, 125 % y 150 %
+        (antes 1 px lógico a 150 % caía entre dos píxeles y se veía gris y borrosa)."""
+        d = self.dpr
+        pen = QPen(c, 1 / d)
+        pen.setCapStyle(Qt.FlatCap)
+        self.p.setPen(pen)
+        if abs(a.x() - b.x()) < 1e-6:
+            x = crisp(a.x(), d)
+            self.p.drawLine(QPointF(x, a.y()), QPointF(x, b.y()))
+        elif abs(a.y() - b.y()) < 1e-6:
+            y = crisp(a.y(), d)
+            self.p.drawLine(QPointF(a.x(), y), QPointF(b.x(), y))
+        else:
+            self.p.drawLine(a, b)
 
     def font(self, px: float, weight: int = 400) -> QFont:
         """Fuente con la escala de letra de este contexto (úsala también para medir texto)."""
@@ -237,7 +384,7 @@ class Ui:
             p.save()
             p.setOpacity(p.opacity() * self.alpha)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(rect, img)
+            draw_scaled(p, rect, img, crop=False)  # copia ya reducida al tamaño físico
             p.restore()
             return
         p.setPen(Qt.NoPen)

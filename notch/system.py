@@ -469,10 +469,37 @@ class AsusOsdGuard:
         u.GetWindowRect(self._hwnd, ctypes.byref(after))
         if after.left == r.left and after.top == r.top:
             # AsusOSD corre como administrador y Windows (UIPI) no deja que un programa normal mueva
-            # sus ventanas. No se reintenta: lo hace el ayudante toolssus_osd_guard.ps1 con permisos.
+            # sus ventanas. No se reintenta: lo hace el ayudante tools\asus_osd_guard.ps1 con permisos.
             self.blocked = True
             return None
         return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+
+def force_foreground(hwnd: int) -> bool:
+    """Pone la ventana delante y con el teclado. Windows solo lo deja a quien recibió la última entrada:
+    tras un atajo suele bastar SetForegroundWindow; si no, se une un momento la entrada de nuestro hilo a
+    la de la ventana activa (AttachThreadInput), que es lo que permite cambiar el foco."""
+    if not IS_WIN:
+        return False
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    try:
+        fg = user32.GetForegroundWindow()
+        if fg == hwnd:
+            return True
+        me = ctypes.windll.kernel32.GetCurrentThreadId()
+        other = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        attached = bool(other and other != me and user32.AttachThreadInput(me, other, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            ok = bool(user32.SetForegroundWindow(hwnd))
+        finally:
+            if attached:
+                user32.AttachThreadInput(me, other, False)
+        return ok
+    except (OSError, AttributeError):
+        return False
 
 
 def hide_window(hwnd: int) -> bool:

@@ -6,8 +6,11 @@ Por qué:
 - Volumen: si el gancho se queda las teclas de volumen y el notch cambia el volumen él mismo,
   Windows no muestra su propio aviso (solo sale el del notch).
 
-Privacidad: no se guarda ni se registra ninguna tecla. Todo lo que no sea Bloq Mayús o volumen se
-devuelve a Windows sin mirarlo. Si la app se cuelga, Windows quita el gancho solo (tiempo límite).
+Atajos de respaldo: si otra app ya tenía registrado Ctrl+Alt+Q o Ctrl+Alt+T (RegisterHotKey
+falla), el gancho los reconoce y se los queda (solo esas dos combinaciones).
+
+Privacidad: no se guarda ni se registra ninguna tecla. Todo lo que no sea Bloq Mayús, volumen o esos
+atajos se devuelve a Windows sin mirarlo. Si la app se cuelga, Windows quita el gancho solo (tiempo límite).
 El brillo NO pasa por aquí: sus teclas las gestiona el firmware del portátil, no llegan como teclas.
 """
 
@@ -23,6 +26,18 @@ VK_NUMLOCK = 0x90
 VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP = 0xAD, 0xAE, 0xAF
 LLKHF_INJECTED = 0x10
 VOLUME_KEYS = {VK_VOLUME_MUTE: "mute", VK_VOLUME_DOWN: "down", VK_VOLUME_UP: "up"}
+VK_Q, VK_T = 0x51, 0x54
+VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN = 0x10, 0x11, 0x12, 0x5B, 0x5C
+COMBOS = {VK_Q: "ask", VK_T: "ocr"}  # con Ctrl+Alt (sin Mayús ni Windows)
+
+
+def classify_combo(vk: int, down: bool, injected: bool, ctrl: bool, alt: bool, other_mods: bool,
+                   wanted: set[str]) -> tuple[str | None, bool]:
+    """(evento "hotkey-ask" / "hotkey-ocr", tragar) para los atajos de respaldo. Lógica pura."""
+    name = COMBOS.get(vk)
+    if injected or name is None or name not in wanted or not (ctrl and alt) or other_mods:
+        return None, False
+    return (f"hotkey-{name}" if down else None), True
 
 
 def classify(vk: int, down: bool, injected: bool, take_volume: bool) -> tuple[str | None, bool]:
@@ -47,6 +62,7 @@ class KeyHook:
     def __init__(self, on_event: Callable[[str], None], take_volume: Callable[[], bool]) -> None:
         self._on_event = on_event
         self._take_volume = take_volume
+        self.combos: set[str] = set()  # atajos que atiende el gancho porque otra app los tenía
         self._hook = None
         self._proc = None  # referencia viva al callback (si no, Python lo libera y Windows se cuelga)
 
@@ -78,8 +94,14 @@ class KeyHook:
                 try:
                     kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
-                    event, swallow = classify(int(kb.vkCode), down, bool(kb.flags & LLKHF_INJECTED),
-                                              self._take_volume())
+                    vk, injected = int(kb.vkCode), bool(kb.flags & LLKHF_INJECTED)
+                    event, swallow = classify(vk, down, injected, self._take_volume())
+                    if not event and not swallow and self.combos and vk in COMBOS:
+                        key = user32.GetAsyncKeyState
+                        pressed = lambda v: bool(key(v) & 0x8000)  # noqa: E731
+                        event, swallow = classify_combo(
+                            vk, down, injected, pressed(VK_CONTROL), pressed(VK_MENU),
+                            pressed(VK_SHIFT) or pressed(VK_LWIN) or pressed(VK_RWIN), self.combos)
                     if event:
                         self._on_event(event)  # debe ser rápido: la app solo lo encola
                     if swallow:

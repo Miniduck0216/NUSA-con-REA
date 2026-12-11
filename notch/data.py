@@ -195,57 +195,133 @@ class Shelf:
 # ---------------------------------------------------------------- Portapapeles
 
 class ClipboardHistory:
+    """Historial del portapapeles. Los fijados van siempre al principio de `items`, no cuentan para
+    `max_items`, no se recortan ni se vacían y se guardan aparte (`save_pins`)."""
+
     def __init__(self, max_items: int = 50) -> None:
         self.max_items = max_items
-        self.items: list[str] = []
+        self.items: list[str] = []  # fijados primero, luego el resto del más nuevo al más viejo
         self.times: dict[str, float] = {}  # texto → momento en que se copió (epoch)
+        self.pinned: set[str] = set()
+
+    @property
+    def pinned_items(self) -> list[str]:
+        return [t for t in self.items if t in self.pinned]
+
+    def view(self, pinned_only: bool = False) -> list[str]:
+        """Lo que se ve en el Estante: todo o solo los fijados."""
+        return self.pinned_items if pinned_only else list(self.items)
+
+    def is_pinned(self, text: str) -> bool:
+        return text in self.pinned
 
     def push(self, text: str, when: float | None = None) -> bool:
-        """Añade texto al frente. Devuelve False si estaba vacío."""
+        """Añade texto al frente (detrás de los fijados). Devuelve False si estaba vacío.
+        Si ya estaba fijado se queda en su sitio y solo se actualiza la hora."""
         import time as _time
 
         if not text or not text.strip():
             return False
-        if text in self.items:
-            self.items.remove(text)
-        self.items.insert(0, text)
+        if text not in self.pinned:
+            if text in self.items:
+                self.items.remove(text)
+            self.items.insert(len(self.pinned), text)
         self.times[text] = _time.time() if when is None else when
         self._trim()
         return True
 
+    def toggle_pin(self, text: str) -> bool:
+        """Fija o desfija. Al fijar pasa a ser el primero; al desfijar, el primero de los no fijados.
+        Devuelve si quedó fijado."""
+        if text not in self.items:
+            return False
+        self.items.remove(text)
+        if text in self.pinned:
+            self.pinned.discard(text)
+            self.items.insert(len(self.pinned), text)
+            self._trim()
+            return False
+        self.pinned.add(text)
+        self.items.insert(0, text)
+        return True
+
     def _trim(self) -> None:
-        del self.items[self.max_items :]
+        loose = 0
+        kept: list[str] = []
+        for t in self.items:
+            if t in self.pinned:
+                kept.append(t)
+            elif loose < self.max_items:
+                kept.append(t)
+                loose += 1
+        self.items = kept
         self.times = {t: self.times[t] for t in self.items if t in self.times}
 
     def clear(self) -> None:
-        self.items.clear()
-        self.times.clear()
+        """Vacía el historial. Los fijados se quedan."""
+        self.items = self.pinned_items
+        self.times = {t: self.times[t] for t in self.items if t in self.times}
 
     def set_max(self, n: int) -> None:
         self.max_items = n
         self._trim()
 
-    def save(self, path: Path) -> None:
+    @staticmethod
+    def _write(path: Path, texts: list[str], times: dict[str, float]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = [{"text": t, "t": self.times.get(t)} for t in self.items]
+        data = [{"text": t, "t": times.get(t)} for t in texts]
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-    def load(self, path: Path) -> None:
+    @staticmethod
+    def _read(path: Path) -> list[tuple[str, float | None]]:
         """Lee el formato actual ([{text, t}]) y el antiguo (lista de textos)."""
         if not path.exists():
-            return
+            return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return
-        self.items, self.times = [], {}
+            return []
+        out: list[tuple[str, float | None]] = []
         for x in raw if isinstance(raw, list) else []:
             if isinstance(x, str):
-                self.items.append(x)
+                out.append((x, None))
             elif isinstance(x, dict) and isinstance(x.get("text"), str):
-                self.items.append(x["text"])
-                if isinstance(x.get("t"), (int, float)):
-                    self.times[x["text"]] = float(x["t"])
+                t = x.get("t")
+                out.append((x["text"], float(t) if isinstance(t, (int, float)) else None))
+        return out
+
+    def save(self, path: Path) -> None:
+        """Guarda el historial (sin los fijados: esos van en `save_pins`)."""
+        self._write(path, [t for t in self.items if t not in self.pinned], self.times)
+
+    def load(self, path: Path) -> None:
+        """Carga el historial detrás de los fijados que ya hubiera."""
+        pins = self.pinned_items
+        self.items = list(pins)
+        self.times = {t: self.times[t] for t in pins if t in self.times}
+        for text, t in self._read(path):
+            if text in self.items:
+                continue
+            self.items.append(text)
+            if t is not None:
+                self.times[text] = t
+        self._trim()
+
+    def save_pins(self, path: Path) -> None:
+        """Los fijados se guardan siempre, aunque no se recuerde el historial."""
+        self._write(path, self.pinned_items, self.times)
+
+    def load_pins(self, path: Path) -> None:
+        """Carga los fijados delante de lo que hubiera."""
+        pins: list[str] = []
+        for text, t in self._read(path):
+            if not text.strip() or text in pins:
+                continue
+            pins.append(text)
+            if t is not None:
+                self.times[text] = t
+        self.pinned |= set(pins)
+        self.items = pins + [t for t in self.items if t not in pins]
         self._trim()
 
 
