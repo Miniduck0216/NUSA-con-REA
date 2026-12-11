@@ -1,0 +1,7 @@
+data: {"candidates": [{"content": {"parts": [{"text": "Hola"}],"role": "model"},"index": 0}],"usageMetadata": {"promptTokenCount": 9}}
+
+data: {"candidates": [{"content": {"parts": [{"text": ", soy **Gemini**."}],"role": "model"},"index": 0}]}
+
+: comentario que se ignora
+data: {"candidates": [{"content": {"parts": [{"text": " ¿En qué te ayudo?"}],"role": "model"},"finishReason": "STOP","index": 0}],"usageMetadata": {"promptTokenCount": 9,"candidatesTokenCount": 12}}
+

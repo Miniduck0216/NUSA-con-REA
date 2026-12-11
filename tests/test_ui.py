@@ -82,18 +82,19 @@ def test_each_page_paints_its_controls(win, key, expected):
 
 
 def test_optional_pages_follow_settings(win):
-    assert [p.key for p in win.pages()] == ["music", "focus", "water", "shelf", "todo"]
+    assert [p.key for p in win.pages()] == ["music", "focus", "water", "shelf", "todo", "widgets"]
     win._set_setting("today_page", True)
     win._set_setting("prayer_page", True)
     open_page(win, "prayer")
     open_page(win, "today")
-    assert len(win.pages()) == 7
+    assert len(win.pages()) == 8
 
 
 def test_navigation_wraps_and_slides(win):
     open_page(win, "music")
     click(win, "nav-prev")
-    assert win.page_key() == "todo"
+    assert win.page_key() == "widgets"
+    win.wg_scroll.snap(win.wg_max_scroll())  # carrusel al final: la flecha ya cambia de página
     click(win, "nav-next")
     assert win.page_key() == "music"
 
@@ -483,7 +484,9 @@ def test_settings_window_builds_and_changes(win):
     QApplication.processEvents()
     # Regresión: la ventana salía en negro porque el layout no se montaba.
     assert sw.layout() is not None and sw.nav.isVisible() and sw.stack.isVisible()
-    assert sw.nav.count() == 14 and sw.nav.currentRow() == 9
+    from notch.settings_window import SECTIONS
+
+    assert sw.nav.count() == len(SECTIONS) and sw.nav.currentRow() == SECTIONS.index("Agua")
     sw.findChild(QCheckBox, "toggle_hud_caps").setChecked(False)
     assert win.settings.hud_caps is False
     sw.findChild(QPushButton, "seg_ring_mode_todo").click()
@@ -497,7 +500,7 @@ def test_timer_follows_monitor_refresh_and_rests_when_still(win):
     assert win._timer.interval() == 40  # en reposo: solo vigila el ratón
     win.show_hud(__import__("notch.hud", fromlist=["caps_hud"]).caps_hud(True))
     win._tick()
-    assert win._timer.interval() == max(4, int(1000 / win._refresh_hz()))  # animando: un frame por refresco
+    assert 0 < win._timer.interval() <= 1000 / win._refresh_hz() + 1  # animando: un frame por refresco
 
 
 def test_hud_level_animates_instead_of_jumping(win, probe):

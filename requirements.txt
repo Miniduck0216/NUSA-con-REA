@@ -7,9 +7,13 @@ winrt-Windows.ApplicationModel==4!10.0.28000.2957
 winrt-Windows.Devices.Bluetooth==4!10.0.28000.2957
 winrt-Windows.Devices.Enumeration==4!10.0.28000.2957
 winrt-Windows.Devices.Enumeration.Pnp==4!10.0.28000.2957
+winrt-Windows.Devices.Geolocation==4!10.0.28000.2957
 winrt-Windows.Foundation==4!10.0.28000.2957
 winrt-Windows.Foundation.Collections==4!10.0.28000.2957
+winrt-Windows.Globalization==4!10.0.28000.2957
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957
 winrt-Windows.Media.Control==4!10.0.28000.2957
+winrt-Windows.Media.Ocr==4!10.0.28000.2957
 winrt-Windows.Storage.Streams==4!10.0.28000.2957
 winrt-Windows.UI.Notifications==4!10.0.28000.2957
 winrt-Windows.UI.Notifications.Management==4!10.0.28000.2957

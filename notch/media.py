@@ -72,7 +72,7 @@ def diag(msg: str) -> None:
 class WinRTWorker(threading.Thread):
     MEDIA_EVERY = 0.25
     PROPS_EVERY = 1.0
-    BT_EVERY = 2.0  # respaldo; lo normal es el aviso inmediato del DeviceWatcher
+    BT_EVERY = 30.0  # solo respaldo: los cambios llegan al momento por el DeviceWatcher (antes cada 2 s, innecesario)
     NOTIF_EVERY = 1.5
 
     def __init__(self) -> None:

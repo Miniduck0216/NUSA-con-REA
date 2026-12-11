@@ -9,7 +9,18 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPainterPathStroker,
+    QPen,
+    QRadialGradient,
+    QTransform,
+)
 
 STROKE = 1.9
 
@@ -494,23 +505,114 @@ def _numpad(p, stroke, fill):
             p.drawRoundedRect(QRectF(6.6 + col * 4, 6.6 + row * 4, 2.8, 2.8), 0.8, 0.8)
 
 
-def _hand(p, stroke, fill):
-    """Mano abierta saludando: palma redondeada, cuatro dedos y pulgar."""
-    p.setPen(Qt.NoPen)
-    p.setBrush(fill)
-    shape = QPainterPath()
-    shape.addRoundedRect(QRectF(6.2, 10.5, 11.6, 10.5), 4.6, 4.6)
-    for x, top in ((6.4, 4.2), (9.2, 2.6), (12.0, 3.0), (14.8, 4.8)):
-        shape.addRoundedRect(QRectF(x, top, 2.6, 11.0), 1.3, 1.3)
-    thumb = QPainterPath()
-    thumb.addRoundedRect(QRectF(-1.3, -1.3, 2.6, 8.0), 1.3, 1.3)
-    from PySide6.QtGui import QTransform
-
+def _capsule(cx: float, top: float, base: float, w: float, angle: float) -> QPainterPath:
+    """Cápsula vertical (dedo) girada `angle` grados desde el centro de su base."""
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(cx - w / 2, top, w, base - top), w / 2, w / 2)
     tr = QTransform()
-    tr.translate(17.6, 12.4)
-    tr.rotate(-38)
-    shape.addPath(tr.map(thumb))
-    p.drawPath(shape.simplified())
+    tr.translate(cx, base)
+    tr.rotate(angle)
+    tr.translate(-cx, -base)
+    return tr.map(path)
+
+
+# Dedos de la mano: x del centro, punta, ancho y giro (en abanico, para que se separen en las puntas).
+_FINGERS = ((8.6, 4.4, 3.3, -9.0), (11.8, 2.8, 3.4, -3.0), (15.0, 3.6, 3.3, 3.0), (17.9, 6.2, 3.0, 10.0))
+# Muñeca: centro de la base de la palma. La mascota gira la mano desde aquí.
+HAND_WRIST = (12.8, 21.8)
+
+
+def _hand(p, stroke, fill):
+    """Mano abierta saludando: palma redondeada, cuatro dedos en abanico y pulgar hacia fuera.
+
+    Todo es un único trazado con relleno de bobinado: las piezas se solapan sin dejar huecos ni
+    costuras (antes salían agujeros negros) y con transparencia no se ven las uniones. Las curvas
+    no pasan por operaciones booleanas, que las convierten en polígonos y se notan las facetas."""
+    base = QColor(fill)
+    palm = QPainterPath()
+    palm.moveTo(7.0, 12.0)
+    palm.lineTo(18.6, 12.0)
+    palm.cubicTo(19.6, 13.0, 19.8, 18.0, 17.6, 20.2)
+    palm.quadTo(15.8, 21.8, 12.8, 21.8)
+    palm.cubicTo(8.8, 21.9, 6.5, 19.2, 6.7, 15.5)
+    palm.closeSubpath()
+    fingers = [_capsule(cx, top, 15.0, w, ang) for cx, top, w, ang in _FINGERS]
+    shape = QPainterPath()
+    shape.setFillRule(Qt.WindingFill)
+    for part in (palm, _capsule(9.2, 10.8, 19.0, 3.7, -46), *fingers):
+        shape.addPath(part)
+    # relleno con un degradado suave: algo más claro arriba a la izquierda
+    g = QLinearGradient(7, 3, 16, 22)
+    g.setColorAt(0, base.lighter(108))
+    g.setColorAt(1, base.darker(108))
+    p.setPen(Qt.NoPen)
+    p.setBrush(g)
+    p.drawPath(shape)
+    # sombreado sutil hacia el borde inferior derecho, solo dentro de la mano
+    p.save()
+    p.setClipPath(shape, Qt.IntersectClip)
+    shade = base.darker(140)
+    shade.setAlphaF(base.alphaF() * 0.5)
+    rg = QRadialGradient(QPointF(10.5, 10.5), 13.5)
+    rg.setColorAt(0.7, QColor(0, 0, 0, 0))
+    rg.setColorAt(1.0, shade)
+    p.setBrush(rg)
+    p.drawRect(QRectF(0, 0, 24, 24))
+    p.restore()
+    # líneas entre dedos donde se juntan, que se desvanecen hacia la palma
+    line = base.darker(150)
+    line.setAlphaF(base.alphaF() * 0.85)
+    clear = QColor(line)
+    clear.setAlpha(0)
+    lg = QLinearGradient(0, 9.5, 0, 13.8)
+    lg.setColorAt(0, line)
+    lg.setColorAt(1, clear)
+    pen = QPen(QBrush(lg), 0.75)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(pen)
+    band = QPainterPath()
+    band.addRect(QRectF(0, 0, 24, 14))
+    for prev, cur in zip(fingers, fingers[1:]):
+        p.save()
+        p.setClipPath(prev.intersected(band), Qt.IntersectClip)
+        p.drawPath(cur)
+        p.restore()
+
+
+def _pin_body() -> QPainterPath:
+    """Chincheta: cabeza redondeada, cuello y base ancha. Sin la aguja."""
+    path = QPainterPath()
+    path.moveTo(9.2, 3.8)
+    path.lineTo(14.8, 3.8)
+    path.quadTo(16.2, 3.8, 16.2, 5.2)
+    path.quadTo(16.2, 6.4, 15.0, 6.6)
+    path.lineTo(15.0, 10.2)
+    path.lineTo(17.6, 13.2)
+    path.quadTo(18.4, 14.5, 17.0, 14.5)
+    path.lineTo(7.0, 14.5)
+    path.quadTo(5.6, 14.5, 6.4, 13.2)
+    path.lineTo(9.0, 10.2)
+    path.lineTo(9.0, 6.6)
+    path.quadTo(7.8, 6.4, 7.8, 5.2)
+    path.quadTo(7.8, 3.8, 9.2, 3.8)
+    path.closeSubpath()
+    return path
+
+
+def _pin(p, stroke, fill, filled: bool = False):
+    """Chincheta inclinada. Rellena cuando el elemento está fijado."""
+    p.translate(12, 12)
+    p.rotate(35)
+    p.translate(-12, -12)
+    p.setPen(stroke)
+    p.setBrush(fill if filled else Qt.NoBrush)
+    p.drawPath(_pin_body())
+    p.drawLine(QPointF(12, 14.5), QPointF(12, 20.5))
+
+
+def _pin_fill(p, stroke, fill):
+    _pin(p, stroke, fill, True)
 
 
 def _close(p, stroke, fill):
@@ -525,6 +627,303 @@ def _check(p, stroke, fill):
     p.drawLine(QPointF(10.2, 16.5), QPointF(18, 7.5))
 
 
+# ---------------------------------------------------------------- clima
+# Iconos del tiempo en color (sol amarillo, nube clara, lluvia celeste…). Con `mono` todo va de un
+# color, como el resto de iconos. Misma rejilla de 24×24 y trazo redondeado.
+#
+# Calidad: las nubes son varios círculos y una base en el mismo trazado con relleno "winding" (sin
+# operaciones booleanas, que convierten las curvas en polígonos y se veían facetadas). El hueco de
+# aire entre una nube y lo que hay detrás se borra en una capa propia (weather_image), que además
+# queda en caché ya al tamaño físico: no se redibuja cada frame.
+
+WX_COLORS = {
+    "sun": "#ffd60a", "ray": "#ffc233", "cloud": "#f2f2f7", "cloud-back": "#9aa3b5",
+    "rain": "#64d2ff", "snow": "#ffffff", "bolt": "#ffd60a", "moon": "#f6e7b4", "star": "#f6e7b4",
+    "fog": "#c7c7cc",
+}
+WEATHER_CONDITIONS = ["clear", "clear-night", "partly", "partly-night", "cloudy", "rain", "snow", "storm", "fog"]
+
+
+def _cloud_path(x: float, y: float, s: float = 1.0) -> QPainterPath:
+    """Nube: base redondeada y tres lóbulos. (x, y) = esquina inferior izquierda."""
+    path = QPainterPath()
+    path.setFillRule(Qt.WindingFill)
+    path.addRoundedRect(QRectF(x, y - 6 * s, 15 * s, 6 * s), 3 * s, 3 * s)
+    # Lóbulos alineados con los extremos de la base: el contorno sigue sin muescas.
+    for cx, cy, r in ((3.6, -5.4, 3.6), (8.6, -7.4, 4.6), (12.2, -5.2, 2.8)):
+        path.addEllipse(QPointF(x + cx * s, y + cy * s), r * s, r * s)
+    return path
+
+
+def _halo_path(path: QPainterPath, width: float) -> QPainterPath:
+    """Contorno de `path` engordado `width`: el hueco de aire que separa una forma de lo de detrás."""
+    st = QPainterPathStroker()
+    st.setWidth(width)
+    st.setJoinStyle(Qt.RoundJoin)
+    st.setCapStyle(Qt.RoundCap)
+    out = st.createStroke(path)
+    out.setFillRule(Qt.WindingFill)
+    out.addPath(path)
+    return out
+
+
+def _bolt_parts() -> list[QPainterPath]:
+    """Rayo en tres piezas (se rellenan por separado: unidas, sus sentidos opuestos dejaban un hueco)."""
+    rect = QPainterPath()
+    rect.addRect(QRectF(11.0, 16.6, 1.6, 1.8))
+    return [_rounded_triangle([(13.2, 12.6), (8.6, 18.4), (12.2, 18.4)], 0.6),
+            _rounded_triangle([(11.2, 23.0), (15.6, 16.6), (11.8, 16.6)], 0.6), rect]
+
+
+def _moon_path(cx: float, cy: float, r: float) -> QPainterPath:
+    """Luna creciente sin operaciones booleanas: el arco de fuera y el del mordisco."""
+    cut = QPointF(cx + r * 0.55, cy - r * 0.42)
+    cut_r = r * 0.86
+    dx, dy = cut.x() - cx, cut.y() - cy
+    d = math.hypot(dx, dy)
+    a = (r * r - cut_r * cut_r + d * d) / (2 * d)
+    h = math.sqrt(max(0.0, r * r - a * a))
+    mx, my = cx + a * dx / d, cy + a * dy / d
+    p1 = QPointF(mx + h * dy / d, my - h * dx / d)  # puntos donde se cruzan los dos círculos
+    p2 = QPointF(mx - h * dy / d, my + h * dx / d)
+
+    def ang(c: QPointF, pt: QPointF) -> float:  # grados de Qt (0 = derecha, sentido antihorario)
+        return math.degrees(math.atan2(-(pt.y() - c.y()), pt.x() - c.x()))
+
+    outer = QRectF(cx - r, cy - r, 2 * r, 2 * r)
+    inner = QRectF(cut.x() - cut_r, cut.y() - cut_r, 2 * cut_r, 2 * cut_r)
+    o1, o2 = ang(QPointF(cx, cy), p1), ang(QPointF(cx, cy), p2)
+    i1, i2 = ang(cut, p2), ang(cut, p1)
+    path = QPainterPath()
+    path.arcMoveTo(outer, o1)
+    path.arcTo(outer, o1, (o2 - o1) % 360)  # el borde de fuera, por el lado lejos del mordisco
+    path.arcTo(inner, i1, -((i1 - i2) % 360))  # y vuelve por dentro del mordisco
+    path.closeSubpath()
+    return path
+
+
+def _sun_shape(p, c, cx: float, cy: float, r: float) -> None:
+    p.setPen(Qt.NoPen)
+    p.setBrush(c("sun"))
+    p.drawEllipse(QPointF(cx, cy), r, r)
+    p.setPen(_pen(c("ray"), 1.7))
+    for i in range(8):
+        a = math.pi * i / 4
+        p.drawLine(QPointF(cx + (r + 2.0) * math.cos(a), cy + (r + 2.0) * math.sin(a)),
+                   QPointF(cx + (r + 3.6) * math.cos(a), cy + (r + 3.6) * math.sin(a)))
+
+
+def _fill(p, brush, path: QPainterPath) -> None:
+    p.setPen(Qt.NoPen)
+    p.setBrush(brush)
+    p.drawPath(path)
+
+
+def _gap(p, layer: bool, front: QPainterPath, width: float, draw_back) -> None:
+    """Pinta `draw_back` dejando un hueco alrededor de `front`. En capa propia se borra el hueco
+    (curvas perfectas); dibujando directo se recorta (iconos de un color, pequeños)."""
+    halo = _halo_path(front, width)
+    if layer:
+        draw_back()
+        p.save()
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        _fill(p, QColor(0, 0, 0), halo)
+        p.restore()
+        return
+    p.save()
+    clip = QPainterPath()
+    clip.addRect(QRectF(-2, -2, 28, 28))
+    p.setClipPath(clip.subtracted(halo.simplified()), Qt.IntersectClip)
+    draw_back()
+    p.restore()
+
+
+def draw_weather(p: QPainter, cond: str, c, layer: bool = False) -> None:
+    """Dibuja el estado `cond` en la rejilla 24×24. `c(clave)` da el color de cada parte."""
+    if cond == "clear":
+        _sun_shape(p, c, 12, 12, 4.6)
+    elif cond == "clear-night":
+        _fill(p, c("moon"), _moon_path(11, 13, 7.2))
+        p.setBrush(c("star"))
+        for sx, sy, r in ((18.6, 5.2, 1.1), (20.2, 10.4, 0.75)):
+            p.drawEllipse(QPointF(sx, sy), r, r)
+    elif cond in ("partly", "partly-night"):
+        front = _cloud_path(5.5, 20.5)
+        if cond == "partly":
+            _gap(p, layer, front, 2.4, lambda: _sun_shape(p, c, 9, 9.2, 3.8))
+        else:
+            _gap(p, layer, front, 2.4, lambda: _fill(p, c("moon"), _moon_path(9, 9.5, 5.4)))
+        _fill(p, c("cloud"), front)
+    elif cond == "cloudy":
+        front = _cloud_path(3.0, 19.5, 1.05)
+        _gap(p, layer, front, 2.4, lambda: _fill(p, c("cloud-back"), _cloud_path(9.0, 13.0, 0.8)))
+        _fill(p, c("cloud"), front)
+    elif cond == "rain":
+        _fill(p, c("cloud"), _cloud_path(4.5, 14.5))
+        p.setPen(_pen(c("rain"), 1.9))
+        for x in (7.5, 11.5, 15.5):
+            p.drawLine(QPointF(x + 0.9, 17.0), QPointF(x - 0.6, 21.0))
+    elif cond == "snow":
+        _fill(p, c("cloud"), _cloud_path(4.5, 14.5))
+        p.setBrush(c("snow"))
+        for x, y in ((7.6, 18.0), (12.0, 20.6), (16.4, 18.0)):
+            p.drawEllipse(QPointF(x, y), 1.35, 1.35)
+    elif cond == "storm":
+        parts = _bolt_parts()
+        bolt = QPainterPath()
+        bolt.setFillRule(Qt.WindingFill)
+        for part in parts:
+            bolt.addPath(part)
+        _gap(p, layer, bolt, 2.2, lambda: _fill(p, c("cloud"), _cloud_path(4.5, 14.0)))
+        for part in parts:
+            _fill(p, c("bolt"), part)
+    elif cond == "fog":
+        _fill(p, c("cloud"), _cloud_path(4.5, 13.0))
+        p.setPen(_pen(c("fog"), 1.9))
+        p.drawLine(QPointF(4.0, 16.8), QPointF(17.0, 16.8))
+        p.drawLine(QPointF(7.0, 20.4), QPointF(20.0, 20.4))
+
+
+_WX_CACHE: dict[tuple, QImage] = {}
+
+
+def weather_image(cond: str, side_px: int, mono: str | None = None) -> QImage:
+    """Icono del tiempo ya pintado a `side_px` píxeles físicos (en caché)."""
+    key = (cond, side_px, mono)
+    img = _WX_CACHE.get(key)
+    if img is None:
+        if len(_WX_CACHE) > 120:
+            _WX_CACHE.clear()
+        img = QImage(side_px, side_px, QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        q = QPainter(img)
+        q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+        q.scale(side_px / 24, side_px / 24)
+        draw_weather(q, cond, lambda k: QColor(mono or WX_COLORS[k]), layer=True)
+        q.end()
+        _WX_CACHE[key] = img
+    return img
+
+
+def draw_weather_icon(p: QPainter, cond: str, rect: QRectF, alpha: float = 1.0, mono: str | None = None) -> None:
+    """Icono del tiempo en color (o de un color con `mono`) dentro de `rect`, nítido a cualquier escala:
+    se pinta al tamaño físico (con la escala de Windows) y se coloca alineado al píxel."""
+    if alpha <= 0.003:
+        return
+    side = min(rect.width(), rect.height())
+    t = p.transform()
+    dev = p.device()
+    dpr = dev.devicePixelRatioF() if dev is not None else 1.0
+    scale = max(abs(t.m11()), 1e-6)
+    px = max(4, round(side * scale * dpr))
+    img = weather_image(cond, px, mono)
+    size = px / (scale * dpr)
+    x = rect.center().x() - size / 2
+    y = rect.center().y() - size / 2
+    if t.m12() == 0 and t.m21() == 0:  # sin giro: alineado a píxeles físicos, sin remuestreo borroso
+        pt = t.map(QPointF(x, y))
+        x += (round(pt.x() * dpr) - pt.x() * dpr) / (scale * dpr)
+        y += (round(pt.y() * dpr) - pt.y() * dpr) / (scale * dpr)
+    p.save()
+    p.setOpacity(p.opacity() * alpha)
+    p.drawImage(QRectF(x, y, size, size), img)
+    p.restore()
+
+
+def _wx_icon(cond: str):
+    def fn(p, stroke, fill):
+        draw_weather(p, cond, lambda _k: fill)
+    return fn
+
+
+
+def _widgets(p, stroke, fill):
+    p.setPen(stroke)
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(4, 4, 7, 7), 2.2, 2.2)
+    p.drawRoundedRect(QRectF(4, 13, 7, 7), 2.2, 2.2)
+    p.drawRoundedRect(QRectF(13, 13, 7, 7), 2.2, 2.2)
+    p.setPen(Qt.NoPen)
+    p.setBrush(fill)
+    p.drawEllipse(QPointF(16.5, 7.5), 3.6, 3.6)
+
+
+def _sparkle(p, stroke, fill):
+    """Destello de cuatro puntas con uno pequeño al lado (Pregunta)."""
+    def star(cx, cy, r, w):
+        path = QPainterPath()
+        path.moveTo(cx, cy - r)
+        path.quadTo(cx + w, cy - w, cx + r, cy)
+        path.quadTo(cx + w, cy + w, cx, cy + r)
+        path.quadTo(cx - w, cy + w, cx - r, cy)
+        path.quadTo(cx - w, cy - w, cx, cy - r)
+        path.closeSubpath()
+        return path
+
+    p.setPen(Qt.NoPen)
+    p.setBrush(fill)
+    p.drawPath(star(10.5, 13, 8.2, 1.6))
+    p.drawPath(star(18.4, 5.6, 3.6, 0.8))
+
+
+def _translate(p, stroke, fill):
+    """Dos bocadillos superpuestos: una "A" delante y líneas de texto detrás (Traducir)."""
+    p.setPen(stroke)
+    p.setBrush(Qt.NoBrush)
+    front_r = QRectF(3.5, 3.5, 10, 9.5)
+    gap = QPainterPath()
+    gap.addRect(QRectF(-2, -2, 28, 28))
+    hole = QPainterPath()
+    hole.addRoundedRect(front_r.adjusted(-1.8, -1.8, 1.8, 1.8), 4.5, 4.5)
+    p.save()
+    p.setClipPath(gap.subtracted(hole))  # el de detrás no se ve a través del de delante
+    p.drawRoundedRect(QRectF(9.5, 8.5, 11, 10), 3, 3)
+    p.drawLine(QPointF(13.5, 18.5), QPointF(12.6, 20.8))
+    p.drawLine(QPointF(14.6, 12.4), QPointF(17.6, 12.4))
+    p.drawLine(QPointF(12.6, 15.4), QPointF(17.6, 15.4))
+    p.restore()
+    p.drawRoundedRect(front_r, 3, 3)
+    p.setPen(_pen(stroke.color(), 1.6))
+    p.drawLine(QPointF(6.5, 10.4), QPointF(8.5, 5.9))
+    p.drawLine(QPointF(8.5, 5.9), QPointF(10.5, 10.4))
+    p.drawLine(QPointF(7.3, 8.8), QPointF(9.7, 8.8))
+
+
+def _scan(p, stroke, fill):
+    """Esquinas de un visor con líneas de texto dentro (OCR)."""
+    p.setPen(stroke)
+    p.setBrush(Qt.NoBrush)
+    for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+        cx, cy = 12 - 8 * sx, 12 - 8 * sy
+        path = QPainterPath()
+        path.moveTo(cx, cy + 4.5 * sy)
+        path.lineTo(cx, cy + 1.8 * sy)
+        path.quadTo(cx, cy, cx + 1.8 * sx, cy)
+        path.lineTo(cx + 4.5 * sx, cy)
+        p.drawPath(path)
+    p.drawLine(QPointF(8, 9.5), QPointF(16, 9.5))
+    p.drawLine(QPointF(8, 12.5), QPointF(16, 12.5))
+    p.drawLine(QPointF(8, 15.5), QPointF(13, 15.5))
+
+
+def _send(p, stroke, fill):
+    """Flecha hacia arriba (enviar)."""
+    p.setPen(_pen(stroke.color(), 2.3))
+    p.setBrush(Qt.NoBrush)
+    p.drawLine(QPointF(12, 18.5), QPointF(12, 6))
+    p.drawLine(QPointF(6.8, 11), QPointF(12, 5.6))
+    p.drawLine(QPointF(17.2, 11), QPointF(12, 5.6))
+
+
+def _equals(p, stroke, fill):
+    """Calculadora sencilla: marco con "=" (cálculo rápido)."""
+    p.setPen(stroke)
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(4.5, 3.5, 15, 17), 3.5, 3.5)
+    p.drawLine(QPointF(8.5, 10.5), QPointF(15.5, 10.5))
+    p.drawLine(QPointF(8.5, 14.5), QPointF(15.5, 14.5))
+
+
 _ICONS = {
     "play": _play, "pause": _pause, "next": _next, "prev": _prev, "music": _music,
     "lyrics": _lyrics, "volume": _volume, "mute": _mute, "timer": _timer, "cup": _cup,
@@ -535,6 +934,10 @@ _ICONS = {
     "copy": _copy, "caps": _caps, "sun": _sun, "keyboard": _keyboard, "bolt": _bolt,
     "battery": _battery, "battery-low": _battery_low, "wifi": _wifi, "wifi-off": _wifi_off,
     "headphones": _headphones, "close": _close, "check": _check, "bluetooth": _bluetooth, "hand": _hand, "numpad": _numpad,
+    "pin": _pin, "pin-fill": _pin_fill,
 }
+_ICONS.update({f"wx-{c}": _wx_icon(c) for c in WEATHER_CONDITIONS})
+_ICONS["widgets"] = _widgets
+_ICONS.update({"sparkle": _sparkle, "translate": _translate, "scan": _scan, "send": _send, "equals": _equals})
 
 ICON_NAMES = sorted(_ICONS)
